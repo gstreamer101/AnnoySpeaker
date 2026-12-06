@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import pytest
+
 import textproc
 from textproc import (
     TAIL_PADDING,
