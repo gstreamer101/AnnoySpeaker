@@ -104,7 +104,9 @@ pytest                  # 저장소 루트에서 (또는: gui/.venv/bin/python -
 | 테스트 | 검증 대상 기능 | 정상 동작(기대) |
 |---|---|---|
 | `test_split_chunks_empty_input` | 청크 분할 | 빈/공백 입력은 `[]` |
-| `test_split_chunks_merges_short_sentences` | 청크 분할 | 짧은 문장들은 한 청크로 합침(생성 호출 수 절감) |
+| `test_split_chunks_one_sentence_per_chunk` | 청크 분할 (목소리 고정) | 한·영 대화문도 **문장마다 한 청크** — 합치면 모델이 대화 상대를 다른 목소리로 연기함(dev-log 22) |
+| `test_split_chunks_keeps_closing_quote_with_sentence` | 청크 분할 | 닫는 따옴표·괄호는 앞 문장에 붙음(다음 문장 앞에 남지 않음) |
+| `test_export_defaults_use_recommended_cloning_sampling` | 생성 파라미터 | export 기본 샘플링이 모델 권장값(temperature 0.8, top_k 50) |
 | `test_split_chunks_respects_max_and_keeps_every_letter` | 청크 분할 (긴 글) | 모든 청크 ≤ 150자, 글자·숫자는 하나도 잃지 않음 |
 | `test_split_chunks_cuts_overlong_sentence_at_spaces` | 청크 분할 | 종결부호 없는 긴 문장은 공백에서 잘라 단어를 보존 |
 | `test_split_chunks_forces_cut_without_spaces` | 청크 분할 | 공백 없는 긴 문자열은 최대 길이로 강제 분할 |

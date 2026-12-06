@@ -48,9 +48,14 @@ GST_LAUNCH = os.environ.get(
 )
 AFCONVERT = "/usr/bin/afconvert"
 
-# 한 번의 generate()에 넣을 최대 글자 수. 짧은 문장은 이만큼까지 합쳐 호출
-# 횟수(참조 음성 prefill 비용)를 줄이고, 긴 문장은 공백에서 자른다.
+# 한 번의 generate()에 넣을 최대 글자 수 — 이보다 긴 문장만 공백에서 자른다.
+# 문장끼리는 합치지 않는다: Higgs는 대화형 TTS라 여러 문장을 한 번에 넣으면
+# 대화의 상대 대사를 다른 목소리로 "연기"한다(실측 — 같은 파일 안에서 화자가
+# 바뀜, dev-log 22). 문장마다 참조 음성을 다시 붙여 생성하면 목소리가 고정된다.
 MAX_CHUNK_CHARS = 150
+# 음성 복제 권장 샘플링 (모델 AGENTS.md: temperature 0.8, top_k 50)
+DEFAULT_TEMPERATURE = 0.8
+DEFAULT_TOP_K = 50
 # 청크 사이 무음 (AVSpeech 경로의 postUtteranceDelay 0.25초와 맞춤)
 CHUNK_GAP_S = 0.25
 # 생성 프레임 상한 = 기본 + 글자당. Higgs는 25fps이고 한국어는 초당 6~7자라
@@ -60,8 +65,9 @@ _FRAMES_BASE = 75
 _FRAMES_PER_CHAR = 10
 _FRAMES_MAX = 2048
 
-_ENDERS = ".!?…。！？"
-_SENTENCE_RE = re.compile(r".+?(?:[.!?…。！？]+|$)")
+# 문장 = 종결부호(+ 바로 뒤 닫는 따옴표·괄호)까지. 닫는 따옴표가 다음 문장
+# 앞에 붙지 않게 함께 묶는다: “그만 거둘까?” → 한 문장.
+_SENTENCE_RE = re.compile(r".+?(?:[.!?…。！？]+[\"'”’）)\]」』]*|$)")
 
 
 def eprint(*args: object) -> None:
@@ -72,11 +78,13 @@ def eprint(*args: object) -> None:
 
 
 def split_chunks(text: str, max_chars: int = MAX_CHUNK_CHARS) -> list[str]:
-    """텍스트를 생성 단위 청크로 나눈다.
+    """텍스트를 생성 단위 청크(= 문장)로 나눈다.
 
-    공백을 정리하고 문장 종결부호(.!?… 등) 뒤에서 자른 뒤, 이어지는 짧은
-    문장들은 max_chars까지 합친다. 한 문장이 max_chars를 넘으면 마지막 공백에서
-    (공백이 너무 앞이면 강제로) 자른다. 글자·숫자가 없는 조각(부호만)은 버린다.
+    공백을 정리하고 문장 종결부호(.!?… 등, 뒤따르는 닫는 따옴표 포함) 뒤에서
+    자른다. **문장끼리는 합치지 않는다** — 한 번에 여러 문장을 넣으면 모델이
+    대화 상대를 다른 목소리로 연기한다(MAX_CHUNK_CHARS 주석). 한 문장이
+    max_chars를 넘으면 마지막 공백에서(공백이 너무 앞이면 강제로) 자른다.
+    글자·숫자가 없는 조각(부호만)은 버린다.
     """
     flat = re.sub(r"\s+", " ", text).strip()
     if not flat:
@@ -93,15 +101,7 @@ def split_chunks(text: str, max_chars: int = MAX_CHUNK_CHARS) -> list[str]:
         if sentence:
             pieces.append(sentence)
 
-    chunks: list[str] = []
-    for piece in pieces:
-        if not any(ch.isalnum() for ch in piece):
-            continue
-        if chunks and len(chunks[-1]) + 1 + len(piece) <= max_chars:
-            chunks[-1] = f"{chunks[-1]} {piece}"
-        else:
-            chunks.append(piece)
-    return chunks
+    return [p for p in pieces if any(ch.isalnum() for ch in p)]
 
 
 def frame_limit(chunk: str) -> int:
@@ -279,7 +279,12 @@ def cmd_export(args: argparse.Namespace) -> int:
     with _open_wav(raw_wav, model.sample_rate) as w:
         for i, chunk in enumerate(chunks):
             result = _generate(
-                model, chunk, temperature=args.temperature, seed=args.seed + i, **ref_kw
+                model,
+                chunk,
+                temperature=args.temperature,
+                top_k=args.top_k,
+                seed=args.seed + i,
+                **ref_kw,
             )
             w.writeframes(_pcm16(result.audio, args.volume))
             if i + 1 < len(chunks):
@@ -376,7 +381,8 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("--pitch", type=float, default=1.0, help="음높이 배율")
     e.add_argument("--volume", type=float, default=1.0)
     e.add_argument("--voice", help="참조 음성 id (기본: 첫 음성)")
-    e.add_argument("--temperature", type=float, default=1.0)
+    e.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE)
+    e.add_argument("--top-k", type=int, default=DEFAULT_TOP_K)
     e.add_argument("--seed", type=int, default=1234)
     e.set_defaults(func=cmd_export)
 
