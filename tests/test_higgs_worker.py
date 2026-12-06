@@ -41,8 +41,26 @@ def test_split_chunks_empty_input(text):
     assert split_chunks(text) == []
 
 
-def test_split_chunks_merges_short_sentences():
-    assert split_chunks("하나. 둘! 셋?") == ["하나. 둘! 셋?"]
+def test_split_chunks_one_sentence_per_chunk():
+    # 문장끼리 합치지 않는다 — 합치면 모델이 대화 상대를 다른 목소리로 연기함
+    text = "안녕하세요. Hello, Kim Riyeon. What's your name? 안녕, James. 내 이름은 김이현이야."
+    assert split_chunks(text) == [
+        "안녕하세요.",
+        "Hello, Kim Riyeon.",
+        "What's your name?",
+        "안녕, James.",
+        "내 이름은 김이현이야.",
+    ]
+
+
+def test_split_chunks_keeps_closing_quote_with_sentence():
+    text = "\u201c그만 거둘까?\u201d \u201c잘 생각했네.\u201d 그가 말했다(정말로). 끝!"
+    assert split_chunks(text) == [
+        "\u201c그만 거둘까?\u201d",
+        "\u201c잘 생각했네.\u201d",
+        "그가 말했다(정말로).",
+        "끝!",
+    ]
 
 
 def test_split_chunks_respects_max_and_keeps_every_letter(long_text):
@@ -67,6 +85,14 @@ def test_split_chunks_forces_cut_without_spaces():
 
 def test_split_chunks_drops_punctuation_only_pieces():
     assert split_chunks("... !!! 안녕.") == ["안녕."]
+
+
+def test_export_defaults_use_recommended_cloning_sampling():
+    # 모델 AGENTS.md의 음성 복제 권장값 (temperature 0.8, top_k 50)
+    args = higgs_tts.build_parser().parse_args(
+        ["export", "--model", "m", "--voices-dir", "v", "--out", "o.m4a"]
+    )
+    assert (args.temperature, args.top_k) == (0.8, 50)
 
 
 def test_frame_limit_scales_with_length_and_caps():
