@@ -18,7 +18,12 @@ _TESTS_DIR = Path(__file__).resolve().parent
 _CATALOG = (_TESTS_DIR / "README.md").read_text(encoding="utf-8")
 
 # 카탈로그가 다뤄야 하는 테스트 파일 (이 가드 파일 자체는 제외).
-_CATALOGUED_FILES = ["test_textproc.py", "test_voices.py", "test_plugin_cli.py"]
+_CATALOGUED_FILES = [
+    "test_textproc.py",
+    "test_voices.py",
+    "test_engines.py",
+    "test_plugin_cli.py",
+]
 
 
 def _test_functions(path: Path) -> list[str]:

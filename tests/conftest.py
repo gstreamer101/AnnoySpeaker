@@ -3,7 +3,7 @@
 
 """pytest 공용 설정·픽스처.
 
-순수 로직 모듈(textproc, voices)은 gui/ 안의 최상위 모듈로, 앱이 `python
+순수 로직 모듈(textproc, voices, engines)은 gui/ 안의 최상위 모듈로, 앱이 `python
 main.py`로 실행될 때와 동일하게 import한다. 그래서 gui/를 sys.path에 얹는다.
 (GStreamer/AVSpeech·PySide6 없이 import되므로 헤드리스 CI에서 그대로 돈다.)
 
@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-# gui/ 를 import 경로에 추가 (textproc / voices)
+# gui/ 를 import 경로에 추가 (textproc / voices / engines)
 _GUI_DIR = Path(__file__).resolve().parent.parent / "gui"
 if str(_GUI_DIR) not in sys.path:
     sys.path.insert(0, str(_GUI_DIR))

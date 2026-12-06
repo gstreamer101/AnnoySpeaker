@@ -22,6 +22,7 @@ pytest                  # 저장소 루트에서 (또는: gui/.venv/bin/python -
 |---|---|---|
 | 텍스트 전처리·읽기 문자열·offset_map·속도 곡선 | ✅ 단위 테스트 | 순수 로직(백엔드 무관) |
 | 음성 목록 파싱·필터·기본 선택 | ✅ 단위 테스트 | 순수 로직 |
+| 엔진 레지스트리·내보내기 CLI 계약(argv·진행률 줄) | ✅ 단위 테스트 | 순수 로직 |
 | m4a 내보내기, 플러그인 속성 | ✅ CLI 테스트 (있을 때) | `kb-tts-export`는 **오프라인 합성**이라 헤드리스 가능 |
 | 실제 **재생·발음·일시정지·단어 하이라이트** | ❌ 수동 | AVSpeechSynthesizer 라이브 재생은 헤드리스에서 소리·콜백이 안 나옴 |
 
@@ -70,6 +71,23 @@ pytest                  # 저장소 루트에서 (또는: gui/.venv/bin/python -
 | `test_pick_default_falls_back_to_compact_yuna` | 기본 선택 | 프리미엄이 없으면 compact Yuna |
 | `test_pick_default_none_when_no_yuna` | 기본 선택 | Yuna가 없으면 `None`(첫 항목으로 폴백) |
 
+## B2. 엔진 레지스트리 / 내보내기 CLI 계약 — `tests/test_engines.py`
+
+대상: `gui/engines.py` (엔진 데이터·엔진별 정책·내보내기/음성 목록 명령 조립·진행률 파싱, #71)
+
+| 테스트 | 검증 대상 기능 | 정상 동작(기대) |
+|---|---|---|
+| `test_registry_ids_unique_and_first_is_avspeech` | 레지스트리 | 엔진 id 중복 없음·표시 이름 있음, 첫 항목(기본 선택)은 `avspeech` |
+| `test_avspeech_engine_keeps_previous_behavior` | AVSpeech 엔진 데이터 | kind `text-sink`·sink `macttssink`·export/음성목록 모두 kb-tts-export, 정책은 기존 함수(음성 필터·Yuna 기본·속도 곡선) 그대로 |
+| `test_build_export_argv_matches_kb_tts_export_cli` | 내보내기 argv | `--out/--rate/--pitch/--volume`(소수 둘째 자리)`/--voice` 순서·형식이 kb-tts-export CLI와 일치 |
+| `test_build_export_argv_omits_voice_for_system_default` | 내보내기 argv | 음성이 `None`/빈 값이면 `--voice` 없음(엔진 기본 음성) |
+| `test_build_export_argv_keeps_multi_token_command_prefix` | 명령 접두 | `(인터프리터, 스크립트, 하위명령)` 같은 여러 토큰 명령 뒤에 공통 인자가 붙음 |
+| `test_build_argv_none_when_engine_lacks_command` | 미지원 표현 | 명령이 `None`이면 내보내기·음성 목록 argv 모두 `None` |
+| `test_build_voice_list_argv_appends_flag` | 음성 목록 argv | 명령 뒤에 `--list-voices` |
+| `test_command_available_checks_absolute_path_tokens` | 명령 실행 가능 판정 | 절대 경로 토큰이 모두 존재해야 True, 플래그는 무시, `None`/빈 값/경로 없음은 False |
+| `test_parse_export_progress_contract_lines` | 진행률 줄 해석 | kb-tts-export 실제 형식 `Encoding N chunk(s)`·`... i/N chunks`·`Converting WAV`를 start/chunk/encode로 |
+| `test_parse_export_progress_ignores_other_lines` | 진행률 줄 해석 | `Saved:`·경고·에러 줄은 `None`(진행률 아님) |
+
 ## C. 플러그인 / 네이티브 도구 — `tests/test_plugin_cli.py`
 
 대상: `tools/kb-tts-export`, `plugin/` (시스템 의존 — 도구·GStreamer 없으면 `skip`)
@@ -91,7 +109,7 @@ pytest                  # 저장소 루트에서 (또는: gui/.venv/bin/python -
 ## 테스트 케이스를 추가하는 법
 
 1. **어느 파일에?**
-   - 순수 로직(백엔드 무관) → `test_textproc.py` / `test_voices.py`, 또는 새 순수 모듈이면 `test_<모듈>.py`
+   - 순수 로직(백엔드 무관) → `test_textproc.py` / `test_voices.py` / `test_engines.py`, 또는 새 순수 모듈이면 `test_<모듈>.py` (새 파일은 `test_catalog.py`의 `_CATALOGUED_FILES`에도 추가)
    - 네이티브 도구/플러그인 동작 → `test_plugin_cli.py` (반드시 도구 부재 시 `skip` 가드)
 2. **테스트 작성** — 함수명은 `test_<무엇을_검증>`. 짧은/긴 텍스트는 `short_text`/`long_text` 픽스처(`conftest.py`) 사용. 테스트 데이터는 **저작권 안전한 것만**(자작 또는 퍼블릭 도메인).
 3. **이 문서 갱신** — 위 표에 행 추가: 테스트 함수 / 검증 대상 기능 / 정상 동작.

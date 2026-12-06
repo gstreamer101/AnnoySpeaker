@@ -7,13 +7,13 @@ Layout follows the Windows Balabolka style at a high level: toolbar with
 play/stop/export, an engine selector combobox, a voice selector combobox,
 rate/pitch/volume sliders, a large text edit, and a status bar.
 
-The engine combobox is backed by the ENGINES registry — selecting an entry
-swaps the GStreamer sink element used for playback and the export tool used
-for m4a save. Currently AVSpeechSynthesizer (macttssink) is the only engine;
-the registry is structured so additional macOS TTS APIs wrapped as GStreamer
-sink plugins can be added with a single entry.
+The engine combobox is backed by the ENGINES registry (gui/engines.py). An
+engine decides its playback kind (which player makes the sound), its export
+and voice-list commands, and its per-engine policies (voice filter/default,
+UI speed → rate mapping). Selecting an entry swaps all of these at once.
+Currently AVSpeechSynthesizer (text-sink kind, macttssink) is the only engine.
 
-The voice combobox is filled per-engine from `voice_list_tool --list-voices`
+The voice combobox is filled per-engine from `<voice_list_cmd> --list-voices`
 (for AVSpeech, the kb-tts-export binary). On macOS each voice is bound to a
 language, so the list is sorted by language; the selected voice identifier is
 passed to both playback (the sink's `voice` property) and export (`--voice`).
@@ -22,11 +22,9 @@ passed to both playback (the sink's `voice` property) and export (`--voice`).
 from __future__ import annotations
 
 import os
-import re
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QProcess, Qt, QTimer, Signal
@@ -49,16 +47,24 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-# 순수 로직(텍스트 처리·음성 필터)은 백엔드/UI 의존이 없는 모듈로 분리해
-# 헤드리스 CI에서 단위 테스트한다(이슈 #16). 여기선 그걸 가져다 쓴다.
+# 순수 로직(텍스트 처리·음성 필터·엔진 레지스트리)은 백엔드/UI 의존이 없는
+# 모듈로 분리해 헤드리스 CI에서 단위 테스트한다(이슈 #16, #71). 여기선 그걸
+# 가져다 쓴다.
+from engines import (
+    KIND_TEXT_SINK,
+    Engine,
+    build_export_argv,
+    build_voice_list_argv,
+    command_available,
+    make_engines,
+    parse_export_progress,
+)
 from textproc import (
     TAIL_PADDING,
     build_spoken_text,
     map_spoken_range,
     preprocess_for_speech,
-    ui_speed_to_rate,
 )
-from voices import parse_voice_list, pick_default_voice
 
 
 def _is_frozen_bundle() -> bool:
@@ -143,60 +149,15 @@ except Exception as gst_err:  # framework 미설치/연결 실패 등 — 재생
 
 # ---- TTS 엔진 레지스트리 ---------------------------------------------------
 #
-# Balabolka가 SAPI4 / SAPI5 / MS Speech Platform을 갈아끼우듯, AnnoySpeaker도
-# "엔진"을 콤보박스로 고를 수 있게 한다. 한 엔진 = (재생용 GStreamer sink
-# 엘리먼트) + (m4a export 도구) 한 쌍. 콤보박스에서 엔진을 바꾸면 재생
-# 파이프라인의 sink 엘리먼트와 export 도구가 통째로 교체된다.
-#
-# 지금은 macOS AVSpeechSynthesizer(macttssink) 하나뿐이지만, 다른 macOS TTS
-# API(예: NSSpeechSynthesizer)를 GStreamer sink 플러그인 + export 경로로
-# 감싸 이 리스트에 dict 하나 추가하면 콤보박스에 자동으로 나타난다.
-#
-# 확장 포인트: 엔진마다 지원하는 속성(rate/pitch/volume)이나 그 단위가
-# 다를 수 있다. 현재는 모든 엔진이 macttssink와 동일한 rate/pitch/volume
-# float 속성을 받는다고 가정한다. 엔진별 속성 매핑이 필요해지면 Engine에
-# 필드를 추가한다.
+# 엔진 데이터(재생 방식 kind·내보내기/음성 목록 명령·엔진별 정책)와 내보내기
+# CLI 계약은 순수 모듈 engines.py에 있다. 여기선 실행 환경(.app/개발 모드)에
+# 맞는 도구 경로로 레지스트리를 만든다. 콤보박스는 이 순서대로 채워진다.
+ENGINES: list[Engine] = make_engines(EXPORT_TOOL)
 
-
-@dataclass(frozen=True)
-class Engine:
-    """선택 가능한 TTS 엔진 하나.
-
-    id:              내부 식별자
-    display_name:    콤보박스에 보일 이름
-    sink_element:    재생 파이프라인에서 쓸 GStreamer sink 엘리먼트 이름
-    export_tool:     m4a export 실행 파일 경로 (None = export 미지원)
-    voice_list_tool: 설치된 음성 목록을 출력하는 도구 경로
-                     (`<tool> --list-voices` → "id\\tname\\tlang\\tquality" 줄들).
-                     None = 보이스 열거 미지원 (드롭다운에 "시스템 기본"만).
-    """
-
-    id: str
-    display_name: str
-    sink_element: str
-    export_tool: Path | None
-    voice_list_tool: Path | None
-
-
-ENGINES: list[Engine] = [
-    Engine(
-        id="avspeech",
-        display_name="macOS AVSpeechSynthesizer",
-        sink_element="macttssink",
-        export_tool=EXPORT_TOOL,
-        # AVSpeech 음성 열거는 export 도구의 --list-voices를 재사용
-        # (같은 AVFoundation 바이너리라 .app에 이미 번들됨).
-        voice_list_tool=EXPORT_TOOL,
-    ),
-    # 다음 엔진 예시 (구현되면 주석 해제):
-    # Engine(
-    #     id="nsspeech",
-    #     display_name="macOS NSSpeechSynthesizer (클래식 보이스)",
-    #     sink_element="macnsttssink",          # 별도 GStreamer 플러그인 필요
-    #     export_tool=NS_EXPORT_TOOL,           # 별도 export 도구 필요
-    #     voice_list_tool=NS_EXPORT_TOOL,
-    # ),
-]
+# GUI가 플레이어를 구현해 둔 재생 방식(kind). 여기 없는 kind의 엔진은 ▶가
+# 비활성화된다(내보내기는 export_cmd만 있으면 동작). 새 kind는 플레이어를
+# 구현하고 MainWindow._players에 등록한 뒤 여기에 추가한다.
+PLAYABLE_KINDS = frozenset({KIND_TEXT_SINK})
 
 
 class LabeledSlider(QWidget):
@@ -243,9 +204,9 @@ class LabeledSlider(QWidget):
 
 
 class GstPlayer(QObject):
-    """인프로세스 GStreamer 재생 컨트롤러 (PyGObject).
+    """text-sink 재생 방식(KIND_TEXT_SINK)의 인프로세스 GStreamer 플레이어 (PyGObject).
 
-    파이프라인(filesrc ! capsfilter ! macttssink)을 GUI 프로세스 안에서 직접
+    파이프라인(filesrc ! capsfilter ! <엔진의 sink_element>)을 GUI 프로세스 안에서 직접
     구동한다. 그래야 (a) macttssink가 버스에 올리는 단어 범위 메시지를
     QTimer 폴링으로 받아 실시간 하이라이트에 쓰고, (b) 일시정지/재개/정지를
     엘리먼트에 직접 보낼 수 있다 — gst-launch 서브프로세스로는 불가능. 자세한
@@ -271,16 +232,28 @@ class GstPlayer(QObject):
     def is_active(self) -> bool:
         return self._pipeline is not None
 
+    def preflight(self) -> str | None:
+        """재생을 시작할 수 없는 이유(사용자 안내 문구). 문제없으면 None."""
+        if not PLUGIN_DIR.exists():
+            return f"플러그인 빌드 폴더를 찾을 수 없음: {PLUGIN_DIR}"
+        return None
+
     def play(
         self,
+        engine: Engine,
         text_path: str,
-        sink_element: str,
         rate: float,
         pitch: float,
         volume: float,
         voice: str | None,
     ) -> None:
+        """text_path의 읽기 문자열을 engine의 sink 엘리먼트로 재생.
+
+        rate/pitch/volume은 엔진 값(rate_mapper를 거친 값). 플레이어 공통
+        인터페이스 — 다른 kind의 플레이어도 같은 시그니처를 따른다.
+        """
         self.stop()
+        sink_element = engine.sink_element or ""
         pipeline = Gst.Pipeline.new("annoyspeaker")
         src = Gst.ElementFactory.make("filesrc", "src")
         capsf = Gst.ElementFactory.make("capsfilter", "caps")
@@ -371,16 +344,18 @@ class MainWindow(QMainWindow):
         self._tmp_text_path: str | None = None
         self._current_engine: Engine = ENGINES[0]
         self._has_voices: bool = False
+        self._play_supported: bool = True  # 현재 엔진의 kind에 플레이어가 있는가
         self._omap: list[int] = []  # 읽기 문자열 → 원본 위치 매핑 (현재 재생)
         self._hl_start: int | None = None  # 누적 하이라이트 시작 위치
         self._playback_state = "idle"  # idle / playing / paused
 
-        # 인프로세스 재생 컨트롤러 (PyGObject). framework 미연결이면 None.
-        self._player = GstPlayer(self) if GST_AVAILABLE else None
-        if self._player is not None:
-            self._player.wordSpoken.connect(self._on_word)
-            self._player.finished.connect(self._on_play_finished)
-            self._player.failed.connect(self._on_play_failed)
+        # 재생 방식(kind)별 플레이어. 현재 엔진의 kind로 골라 쓴다
+        # (_active_player). 재생/일시정지 중엔 엔진 콤보박스가 잠기므로 "현재
+        # 엔진의 플레이어 = 재생 중인 플레이어"가 항상 성립한다.
+        # text-sink: 인프로세스 GStreamer(PyGObject) — framework 미연결이면 없음.
+        self._players: dict[str, GstPlayer] = {}
+        if GST_AVAILABLE:
+            self._players[KIND_TEXT_SINK] = self._connect_player(GstPlayer(self))
 
         self._build_toolbar()
         self._build_central()
@@ -388,6 +363,17 @@ class MainWindow(QMainWindow):
 
         self._update_char_count()
         self._on_engine_changed(0)
+
+    def _connect_player(self, player: GstPlayer) -> GstPlayer:
+        """플레이어 공통 시그널(단어 범위·완료·실패)을 창에 연결."""
+        player.wordSpoken.connect(self._on_word)
+        player.finished.connect(self._on_play_finished)
+        player.failed.connect(self._on_play_failed)
+        return player
+
+    def _active_player(self) -> GstPlayer | None:
+        """현재 엔진의 재생 방식에 맞는 플레이어. 없으면 None."""
+        return self._players.get(self._current_engine.kind)
 
     # ---- UI construction ---------------------------------------------------
 
@@ -548,18 +534,27 @@ class MainWindow(QMainWindow):
     def _on_engine_changed(self, index: int) -> None:
         """콤보박스에서 엔진을 바꾸면 현재 엔진을 교체하고 UI를 갱신.
 
-        재생 파이프라인의 sink 엘리먼트와 export 도구가 이 엔진을 따라간다.
+        재생 플레이어(kind)·내보내기 명령·음성 목록·속도 매핑이 이 엔진을 따라간다.
         """
         if not (0 <= index < len(ENGINES)):
             return
-        self._current_engine = ENGINES[index]
+        engine = ENGINES[index]
+        self._current_engine = engine
 
-        # 상태바에 현재 엔진의 sink 엘리먼트 이름 표시
-        self.engine_status.setText(self._current_engine.sink_element)
+        # 상태바에 현재 엔진의 sink 엘리먼트(없으면 재생 방식) 표시
+        self.engine_status.setText(engine.sink_element or engine.kind)
 
-        # export 도구가 없는(또는 빌드 안 된) 엔진이면 내보내기 비활성화
-        tool = self._current_engine.export_tool
-        export_ok = tool is not None and tool.exists()
+        # 플레이어가 없는 재생 방식이면 ▶ 비활성화 (내보내기는 별개로 판단)
+        self._play_supported = engine.kind in PLAYABLE_KINDS
+        self.play_action.setEnabled(self._play_supported)
+        self.play_action.setToolTip(
+            "재생: 처음부터 / 일시정지 중이면 이어재생 (Cmd+Enter)"
+            if self._play_supported
+            else "이 엔진은 아직 재생을 지원하지 않습니다."
+        )
+
+        # export 명령이 없는(또는 빌드 안 된) 엔진이면 내보내기 비활성화
+        export_ok = command_available(engine.export_cmd)
         self.export_action.setEnabled(export_ok)
         self.export_action.setToolTip(
             "현재 텍스트와 슬라이더 설정대로 .m4a 음성 파일로 저장 (Cmd+S)"
@@ -573,26 +568,27 @@ class MainWindow(QMainWindow):
     def _populate_voices(self) -> None:
         """선택 엔진의 설치 음성으로 음성 콤보박스를 채운다.
 
-        `voice_list_tool --list-voices` 출력(id\\tname\\tlang\\tquality)을
-        파싱하고, PREFERRED_VOICE_NAMES(자연 음성 화이트리스트)로 걸러
-        언어→이름 순으로 넣는다. 화이트리스트 음성이 하나도 없으면(도구
-        실패 또는 미설치) "시스템 기본"으로 폴백한다.
+        `<voice_list_cmd> --list-voices` 출력(id\\tname\\tlang\\tquality)을
+        엔진의 voice_parser로 걸러 정렬한 순서대로 넣고, default_voice_picker로
+        기본 선택을 고른다. 남는 음성이 하나도 없으면(명령 실패·미설치·음성
+        열거 미지원) "시스템 기본"으로 폴백한다.
         """
         self.voice_combo.clear()
 
-        # 도구 실행(subprocess)만 여기서 하고, 파싱·필터·정렬·기본선택은 순수
-        # 모듈(voices)에 위임 — 그쪽이 단위 테스트 대상이다.
-        tool = self._current_engine.voice_list_tool
+        # 명령 실행(subprocess)만 여기서 하고, 파싱·필터·정렬·기본선택은 엔진
+        # 정책(순수 함수)에 위임 — 그쪽이 단위 테스트 대상이다.
+        engine = self._current_engine
+        argv = build_voice_list_argv(engine)
         voices: list[tuple[str, str, str, str]] = []  # (lang, name, identifier, quality)
-        if tool is not None and tool.exists():
+        if argv is not None and command_available(engine.voice_list_cmd):
             try:
                 result = subprocess.run(
-                    [str(tool), "--list-voices"],
+                    argv,
                     capture_output=True,
                     text=True,
                     timeout=5,
                 )
-                voices = parse_voice_list(result.stdout)
+                voices = engine.voice_parser(result.stdout)
             except (OSError, subprocess.SubprocessError):
                 pass  # 실패해도 아래 폴백으로 계속 동작
 
@@ -600,7 +596,7 @@ class MainWindow(QMainWindow):
             # name이 이미 "(Premium)"/"(Enhanced)"를 포함하므로 그대로 표시
             self.voice_combo.addItem(f"{name} · {lang}", ident)
 
-        best_ident = pick_default_voice(voices)
+        best_ident = engine.default_voice_picker(voices)
 
         # 음성이 하나도 없으면 시스템 기본으로 폴백
         self._has_voices = self.voice_combo.count() > 0
@@ -617,12 +613,13 @@ class MainWindow(QMainWindow):
         return self.voice_combo.currentData()
 
     def _slider_values(self) -> tuple[float, float, float]:
-        """슬라이더 정수값을 plugin이 받는 float로 매핑.
+        """슬라이더 정수값을 엔진이 받는 float로 매핑.
 
-        속도는 AVSpeech의 비선형성 때문에 ui_speed_to_rate()로 압축.
+        속도는 엔진의 rate_mapper로 변환 (AVSpeech는 비선형성 때문에
+        ui_speed_to_rate()로 압축 — 0.0..2.0x → 0.00..0.70).
         """
         ui_x = self.rate_slider.value() / 10.0  # 0.0..2.0 (사용자 표시)
-        rate = ui_speed_to_rate(ui_x)  # 0.00..0.70 (압축됨)
+        rate = self._current_engine.rate_mapper(ui_x)
         pitch = self.pitch_slider.value() / 100.0  # 0.50..2.00
         volume = self.volume_slider.value() / 100.0  # 0.00..1.00
         return rate, pitch, volume
@@ -635,11 +632,16 @@ class MainWindow(QMainWindow):
             self._start_playback()
 
     def _start_playback(self) -> None:
-        if self._player is None:
-            self._fail(f"GStreamer를 불러올 수 없습니다 (framework 확인). {GST_IMPORT_ERROR}")
+        engine = self._current_engine
+        player = self._active_player()
+        if player is None:
+            if engine.kind == KIND_TEXT_SINK and not GST_AVAILABLE:
+                self._fail(f"GStreamer를 불러올 수 없습니다 (framework 확인). {GST_IMPORT_ERROR}")
+            else:
+                self._fail(f"'{engine.display_name}' 엔진은 아직 재생을 지원하지 않습니다.")
             return
-        if self._player.is_active():
-            self._player.stop()  # 만약을 위한 정리
+        if player.is_active():
+            player.stop()  # 만약을 위한 정리
 
         # 읽기 문자열 + 원본 위치 매핑. spoken은 preprocess+패딩과 바이트 동일이라
         # 오디오는 그대로고, omap으로 단어 범위를 원본에 되돌려 하이라이트한다.
@@ -647,8 +649,9 @@ class MainWindow(QMainWindow):
         if not spoken:
             self.status_label.setText("입력된 텍스트가 없습니다.")
             return
-        if not PLUGIN_DIR.exists():
-            self._fail(f"플러그인 빌드 폴더를 찾을 수 없음: {PLUGIN_DIR}")
+        reason = player.preflight()
+        if reason is not None:
+            self._fail(reason)
             return
 
         # 긴 텍스트도 한 buffer로 처리되도록 임시 파일 + filesrc 사용.
@@ -663,9 +666,9 @@ class MainWindow(QMainWindow):
         self._omap = omap
         self._clear_highlight()
         rate, pitch, volume = self._slider_values()
-        self._player.play(
+        player.play(
+            engine,
             self._tmp_text_path,
-            self._current_engine.sink_element,
             rate,
             pitch,
             volume,
@@ -712,14 +715,15 @@ class MainWindow(QMainWindow):
         if self._export_process is not None:
             return  # 이미 내보내는 중
 
-        export_tool = self._current_engine.export_tool
-        if export_tool is None:
-            self._fail(
-                f"'{self._current_engine.display_name}' 엔진은 m4a 내보내기를 지원하지 않습니다."
-            )
+        engine = self._current_engine
+        if engine.export_cmd is None:
+            self._fail(f"'{engine.display_name}' 엔진은 m4a 내보내기를 지원하지 않습니다.")
             return
-        if not export_tool.exists():
-            self._fail("export 도구가 없습니다. tools/kb-tts-export/ 에서 'make' 실행 필요.")
+        if not command_available(engine.export_cmd):
+            self._fail(
+                f"내보내기 도구를 찾을 수 없습니다: {engine.export_cmd[0]} "
+                "(빌드 필요 — BUILD.md 참고)"
+            )
             return
 
         text = preprocess_for_speech(self.text_edit.toPlainText())
@@ -741,20 +745,11 @@ class MainWindow(QMainWindow):
         if not path.lower().endswith(".m4a"):
             path += ".m4a"
 
+        # 내보내기 CLI 계약(engines.py)대로 argv 조립 — 엔진 명령 접두 + 공통 인자
         rate, pitch, volume = self._slider_values()
-        args = [
-            "--out",
-            path,
-            "--rate",
-            f"{rate:.2f}",
-            "--pitch",
-            f"{pitch:.2f}",
-            "--volume",
-            f"{volume:.2f}",
-        ]
-        voice = self._selected_voice()
-        if voice:
-            args += ["--voice", voice]
+        argv = build_export_argv(engine, path, rate, pitch, volume, self._selected_voice())
+        if argv is None:  # 위에서 걸렀지만 타입상 방어
+            return
 
         proc = QProcess(self)
         proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
@@ -767,9 +762,9 @@ class MainWindow(QMainWindow):
         self._export_buf = ""
         self._export_canceled = False
         self._export_process = proc
-        proc.start(str(export_tool), args)
+        proc.start(argv[0], argv[1:])
         if not proc.waitForStarted(3000):
-            self._fail("kb-tts-export 시작 실패")
+            self._fail(f"내보내기 도구 시작 실패: {Path(argv[0]).name}")
             self._export_process = None
             return
 
@@ -795,7 +790,7 @@ class MainWindow(QMainWindow):
         self.status_label.setText(f"내보내는 중… → {path}")
 
     def _on_export_output(self) -> None:
-        """kb-tts-export의 stderr(병합됨)를 줄 단위로 읽어 진행률 갱신."""
+        """내보내기 도구의 stderr(병합됨)를 줄 단위로 읽어 진행률 갱신."""
         proc = self._export_process
         if proc is None:
             return
@@ -808,23 +803,22 @@ class MainWindow(QMainWindow):
         dlg = self._export_dialog
         if dlg is None:
             return
-        m = re.search(r"Encoding (\d+) chunk", line)
-        if m:
-            total = int(m.group(1))
+        # 줄 해석은 내보내기 CLI 계약의 순수 함수(engines.parse_export_progress)
+        progress = parse_export_progress(line)
+        if progress is None:
+            return
+        stage, done, total = progress
+        if stage == "start":
             dlg.setRange(0, total)
             dlg.setValue(0)
             dlg.setLabelText(f"음성 합성 중…  0/{total}")
-            return
-        m = re.search(r"\.\.\. (\d+)/(\d+) chunks", line)
-        if m:
-            done, total = int(m.group(1)), int(m.group(2))
+        elif stage == "chunk":
             if total:
                 dlg.setRange(0, total)
                 dlg.setValue(done)
                 pct = round(done * 100 / total)
                 dlg.setLabelText(f"음성 합성 중…  {done}/{total} ({pct}%)")
-            return
-        if "Converting WAV" in line:
+        elif stage == "encode":
             # 마지막 m4a 인코딩 단계 — 길이를 알 수 없어 바쁨 표시로 전환
             dlg.setRange(0, 0)
             dlg.setLabelText("오디오 인코딩 중…  (m4a)")
@@ -872,8 +866,9 @@ class MainWindow(QMainWindow):
             self.status_label.setText(f"저장됨: {path}")
 
     def _on_stop(self) -> None:
-        if self._player is not None:
-            self._player.stop()  # unlock()이 즉시 NULL로 내려 매달림 없음
+        player = self._active_player()
+        if player is not None:
+            player.stop()  # unlock()이 즉시 NULL로 내려 매달림 없음
         self._cleanup_tmp_text()
         self._clear_highlight()
         self._apply_state("idle")
@@ -894,15 +889,17 @@ class MainWindow(QMainWindow):
 
     def _do_pause(self) -> None:
         """일시정지 버튼. 일시정지하면 이 버튼은 비활성화되고, 재개는 ▶가 맡는다."""
-        if self._player is not None:
-            self._player.pause()
+        player = self._active_player()
+        if player is not None:
+            player.pause()
         self._apply_state("paused")
         self.status_label.setText("일시정지됨")
 
     def _do_resume(self) -> None:
         """▶가 paused 상태에서 호출 → 멈춘 위치부터 이어재생."""
-        if self._player is not None:
-            self._player.resume()
+        player = self._active_player()
+        if player is not None:
+            player.resume()
         self._apply_state("playing")
         self.status_label.setText("재생 중…")
 
@@ -920,11 +917,13 @@ class MainWindow(QMainWindow):
         - idle:    ▶ on,  ‖ off, ■ off  (처음부터 재생 가능)
         - playing: ▶ off, ‖ on,  ■ on
         - paused:  ▶ on,  ‖ off, ■ on   (▶는 이어재생, ‖는 비활성화)
+
+        ▶는 현재 엔진의 재생 방식에 플레이어가 있을 때만 켠다.
         """
         self._playback_state = state
         playing = state == "playing"
         active = state in ("playing", "paused")
-        self.play_action.setEnabled(not playing)
+        self.play_action.setEnabled(not playing and self._play_supported)
         self.pause_action.setEnabled(playing)
         self.stop_action.setEnabled(active)
         self.engine_combo.setEnabled(not active)
@@ -969,7 +968,7 @@ def _selftest() -> int:
     fd, path = tempfile.mkstemp(suffix=".txt", prefix="selftest-")
     with os.fdopen(fd, "wb") as f:
         f.write("자가진단 문장 하나 둘 셋".encode())
-    player.play(path, ENGINES[0].sink_element, 0.5, 1.0, 1.0, None)
+    player.play(ENGINES[0], path, 0.5, 1.0, 1.0, None)
     QTimer.singleShot(12000, app.quit)
     app.exec()
     try:

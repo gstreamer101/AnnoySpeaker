@@ -39,6 +39,12 @@ ignore = []
 # Ruff가 이것들을 모르므로 검사에서 제외.
 "*.spec" = ["F821"]
 
+[lint.isort]
+# gui/의 순수 로직 모듈. 앱이 `python main.py`로 돌 때(그리고 tests/의
+# conftest가 gui/를 sys.path에 얹을 때) 최상위 모듈로 import된다. 프로젝트
+# 자신의 모듈이므로 서드파티(PySide6 등)와 섞이지 않게 first-party로 묶는다.
+known-first-party = ["engines", "textproc", "voices"]
+
 [format]
 # 문자열 따옴표 통일.
 quote-style = "double"
