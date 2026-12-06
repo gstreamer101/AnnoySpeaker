@@ -24,7 +24,7 @@ pytest                  # 저장소 루트에서 (또는: gui/.venv/bin/python -
 | 음성 목록 파싱·필터·기본 선택 | ✅ 단위 테스트 | 순수 로직 |
 | 엔진 레지스트리·내보내기 CLI 계약(argv·진행률 줄) | ✅ 단위 테스트 | 순수 로직 |
 | Higgs worker 순수 로직(청크 분할·음성 폴더·후처리 명령·코덱 텐서) | ✅ 단위 테스트 | 모델 없이 검증 가능한 부분 |
-| Higgs 실제 합성(m4a 품질·속도) | ❌ 수동 | 모델(3.8GB)·Apple GPU 필요 |
+| Higgs 실제 합성(m4a 품질·속도)·▶ 재생(첫 소리 지연·끊김) | ❌ 수동 | 모델(3.8GB)·Apple GPU·오디오 장치 필요 |
 | m4a 내보내기, 플러그인 속성 | ✅ CLI 테스트 (있을 때) | `kb-tts-export`는 **오프라인 합성**이라 헤드리스 가능 |
 | 실제 **재생·발음·일시정지·단어 하이라이트** | ❌ 수동 | AVSpeechSynthesizer 라이브 재생은 헤드리스에서 소리·콜백이 안 나옴 |
 
@@ -96,6 +96,9 @@ pytest                  # 저장소 루트에서 (또는: gui/.venv/bin/python -
 | `test_higgs_commands_use_install_paths` | Higgs 명령 | 내보내기·음성 목록 argv가 설치 경로(venv Python·스크립트·모델·음성 폴더) + 하위명령으로 시작 |
 | `test_higgs_available_only_when_fully_installed` | Higgs 설치 판정 | venv·스크립트·음성 폴더·모델이 모두 있어야 내보내기 가능, 음성 목록은 모델 없이도 가능 |
 | `test_higgs_speed_is_linear_and_clamped` | Higgs 속도 매핑 | UI 배율 그대로(선형), 0.5~2.0으로 제한(템포 0 불가) |
+| `test_playback_ready_requires_player_and_installed_worker` | ▶ 가능 판정(#75) | 그 kind의 플레이어가 있어야 하고, pcm-stream은 상주 worker(`serve`)가 설치돼 있어야 True |
+| `test_frame_reader_handles_arbitrary_split_points` | 스트리밍 프레임 해석(#75) | JSON 헤더 + 바이너리를 아무 경계에서 잘라 넣어도 같은 프레임, 페이로드 속 `\n`은 줄 구분 아님 |
+| `test_frame_reader_turns_noise_lines_into_errors` | 스트리밍 프레임 해석 | JSON 아닌 줄은 `job` 없는 error 이벤트(라이브러리 잡음 대비) |
 
 ## B3. Higgs TTS 3 worker — `tests/test_higgs_worker.py`
 
@@ -119,6 +122,9 @@ pytest                  # 저장소 루트에서 (또는: gui/.venv/bin/python -
 | `test_needs_postprocess_only_when_tempo_or_pitch_changes` | 후처리 판단 | 속도·음높이가 1.0이면 후처리 생략 |
 | `test_postprocess_argv_passes_spaced_paths_as_single_tokens` | 후처리 명령 | 공백 있는 경로도 한 토큰, `pitch tempo=… pitch=…` 형식 |
 | `test_read_safetensors_prefixed_reads_only_prefix` | 코덱 텐서 읽기 | 접두가 맞는 텐서만 (dtype, shape, bytes)로 |
+| `test_sentence_spans_point_into_original_text` | 문장 span(#75) | 원문 좌표 [s,e)가 공백·줄바꿈을 포함한 원문을 가리키고 겹치지 않음, 정리하면 `split_chunks`와 같음(하이라이트용) |
+| `test_serve_streams_parts_then_final_per_sentence` | 상주 모드 프로토콜(#75) | ready → plan(spans) → 문장마다 조각(final=false)들 + 끝(final=true, 문장 사이 무음 / 마지막은 0바이트) (가짜 모델, numpy 없으면 skip) |
+| `test_serve_cancel_and_errors` | 상주 모드 프로토콜 | cancel은 응답 없이 생성을 멈추고 final(cancelled) 반환, 모르는 job·명령은 error, stdin이 닫히면 종료 |
 | `test_tensor_to_f32_expands_bf16_and_keeps_shape` | bf16 → fp32 | 값·shape 보존, 미지원 dtype은 `ValueError` (numpy 없으면 skip) |
 
 ## C. 플러그인 / 네이티브 도구 — `tests/test_plugin_cli.py`
@@ -162,3 +168,5 @@ AVSpeech 라이브 재생은 헤드리스 자동화가 불가능하므로, **`pl
 | 단어 하이라이트 | 재생 중 관찰 | 들리는 단어와 파란 하이라이트 일치, 재개 후에도 어긋나지 않음 |
 | 끝음절·쉼표 (회귀 #58) | 마지막 줄까지 재생 | 끝음절(받침) 안 잘림, 끝에 "쉼표" 안 읽음 |
 | 내보내기 진행률 (#54) | 저장 중 관찰 | 모달 진행률 바/%·텍스트 입력 잠금·취소 동작, 결과 m4a 정상 |
+| Higgs 재생 (#75, 설치 시) | 엔진 Higgs → ▶ (여러 문장·대화문) | 첫 소리 ~2초, 끝까지 같은 목소리, 문장 사이 끊김 없음, ‖/▶·■ 동작, 1.5배속은 가끔 짧은 버퍼링 |
+| Higgs 메모리 반납 (#75) | Higgs 재생 후 엔진을 AVSpeech로 / 내보내기 / 앱 종료 | `higgs_tts.py serve` 프로세스가 사라짐(활성 상태 보기) |
