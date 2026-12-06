@@ -27,7 +27,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QProcess, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QKeySequence, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
@@ -53,9 +53,11 @@ from PySide6.QtWidgets import (
 from engines import (
     KIND_TEXT_SINK,
     Engine,
+    HiggsInstall,
     build_export_argv,
     build_voice_list_argv,
     command_available,
+    export_temp_files,
     make_engines,
     parse_export_progress,
 )
@@ -78,11 +80,22 @@ if _is_frozen_bundle():
     _BUNDLE_ROOT = Path(sys._MEIPASS)  # type: ignore[attr-defined]
     PLUGIN_DIR = _BUNDLE_ROOT / "plugin"
     EXPORT_TOOL = _BUNDLE_ROOT / "tools" / "kb-tts-export" / "kb-tts-export"
+    HIGGS_SCRIPT = _BUNDLE_ROOT / "tools" / "higgs-tts" / "higgs_tts.py"
 else:
     # 개발 모드 (python main.py)
     PROJECT_ROOT = Path(__file__).resolve().parent.parent
     PLUGIN_DIR = PROJECT_ROOT / "plugin" / "builddir"
     EXPORT_TOOL = PROJECT_ROOT / "tools" / "kb-tts-export" / "kb-tts-export"
+    HIGGS_SCRIPT = PROJECT_ROOT / "tools" / "higgs-tts" / "higgs_tts.py"
+
+# Higgs TTS 3 엔진 설치 위치 (tools/higgs-tts/setup.sh가 만듦). venv·모델은
+# 크고 라이선스상 번들할 수 없어 사용자 폴더에 둔다. 환경변수로 바꿀 수 있다.
+HIGGS_HOME = Path(
+    os.environ.get(
+        "ANNOYSPEAKER_HIGGS_HOME",
+        Path.home() / "Library" / "Application Support" / "AnnoySpeaker" / "higgs",
+    )
+)
 
 # GStreamer Framework는 시스템 의존 (번들 안 함). 공식 .pkg 필요.
 GSTREAMER_FRAMEWORK = Path("/Library/Frameworks/GStreamer.framework/Versions/1.0")
@@ -152,7 +165,20 @@ except Exception as gst_err:  # framework 미설치/연결 실패 등 — 재생
 # 엔진 데이터(재생 방식 kind·내보내기/음성 목록 명령·엔진별 정책)와 내보내기
 # CLI 계약은 순수 모듈 engines.py에 있다. 여기선 실행 환경(.app/개발 모드)에
 # 맞는 도구 경로로 레지스트리를 만든다. 콤보박스는 이 순서대로 채워진다.
-ENGINES: list[Engine] = make_engines(EXPORT_TOOL)
+ENGINES: list[Engine] = make_engines(EXPORT_TOOL, HiggsInstall(HIGGS_HOME, HIGGS_SCRIPT))
+
+
+def _child_env() -> dict[str, str]:
+    """엔진 도구(subprocess) 실행용 환경변수.
+
+    .app(PyInstaller)이나 활성화된 venv의 Python 관련 변수가 엔진 worker의
+    자체 venv Python을 오염시키지 않도록 뺀다. GStreamer 경로 등은 그대로 둔다.
+    """
+    drop = ("PYTHONHOME", "PYTHONPATH", "PYTHONEXECUTABLE", "VIRTUAL_ENV")
+    return {
+        k: v for k, v in os.environ.items() if k not in drop and not k.startswith(("_PYI", "_MEI"))
+    }
+
 
 # GUI가 플레이어를 구현해 둔 재생 방식(kind). 여기 없는 kind의 엔진은 ▶가
 # 비활성화된다(내보내기는 export_cmd만 있으면 동작). 새 kind는 플레이어를
@@ -553,14 +579,23 @@ class MainWindow(QMainWindow):
             else "이 엔진은 아직 재생을 지원하지 않습니다."
         )
 
-        # export 명령이 없는(또는 빌드 안 된) 엔진이면 내보내기 비활성화
+        # export 명령이 없는(또는 빌드·설치 안 된) 엔진이면 내보내기 비활성화
         export_ok = command_available(engine.export_cmd)
         self.export_action.setEnabled(export_ok)
-        self.export_action.setToolTip(
-            "현재 텍스트와 슬라이더 설정대로 .m4a 음성 파일로 저장 (Cmd+S)"
-            if export_ok
-            else "이 엔진은 m4a 내보내기를 지원하지 않습니다."
-        )
+        if export_ok:
+            tip = "현재 텍스트와 슬라이더 설정대로 .m4a 음성 파일로 저장 (Cmd+S)"
+        elif engine.export_cmd is None:
+            tip = "이 엔진은 m4a 내보내기를 지원하지 않습니다."
+        else:
+            tip = engine.setup_hint or "내보내기 도구를 찾을 수 없습니다."
+        self.export_action.setToolTip(tip)
+
+        # 미설치 엔진이면 상태바에도 설치 안내 (툴팁만으론 눈에 안 띔)
+        installed = command_available(engine.export_cmd or engine.voice_list_cmd)
+        if engine.setup_hint and not installed:
+            self.status_label.setText(engine.setup_hint)
+        elif self._playback_state == "idle":
+            self.status_label.setText("준비")
 
         # 엔진별 음성 목록 갱신
         self._populate_voices()
@@ -587,6 +622,7 @@ class MainWindow(QMainWindow):
                     capture_output=True,
                     text=True,
                     timeout=5,
+                    env=_child_env(),
                 )
                 voices = engine.voice_parser(result.stdout)
             except (OSError, subprocess.SubprocessError):
@@ -753,6 +789,10 @@ class MainWindow(QMainWindow):
 
         proc = QProcess(self)
         proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        env = QProcessEnvironment()
+        for key, value in _child_env().items():
+            env.insert(key, value)
+        proc.setProcessEnvironment(env)
         proc.finished.connect(
             lambda code, status, p=path: self._on_export_finished(p, code, status)
         )
@@ -849,10 +889,12 @@ class MainWindow(QMainWindow):
             dlg.close()
 
         if canceled:
-            # 사용자가 취소 → 미완성 산출물(.m4a, 임시 .wav) 정리
-            for p in (path, path + ".tmp.wav"):
+            # 사용자가 취소 → 미완성 산출물 정리: <path>와 <path>.tmp* (내보내기
+            # CLI 계약 — 엔진 도구는 임시 파일을 이 접두로만 만든다)
+            out = Path(path)
+            for p in (out, *export_temp_files(out)):
                 try:
-                    os.remove(p)
+                    p.unlink()
                 except OSError:
                     pass
             self.status_label.setText("내보내기 취소됨")
@@ -983,7 +1025,36 @@ def _selftest() -> int:
         print(f"SELFTEST SPEAK FAIL: 재생 미완료 (단어 {state['words']}개, done={state['done']})")
         return 1
     print(f"SELFTEST SPEAK OK: 단어 {state['words']}개 수신 + 완료 (소리 정상일 가능성 높음)")
+    _selftest_optional_engines()
     return 0
+
+
+def _selftest_optional_engines() -> None:
+    """선택 설치 엔진(Higgs 등) 상태 보고 — 정보용, 종료 코드엔 영향 없음.
+
+    번들에서 worker 스크립트 경로가 맞는지, 정리한 환경(_child_env)으로 엔진의
+    자체 venv Python이 실제로 실행되는지(음성 목록 계약)를 확인한다.
+    """
+    for engine in ENGINES:
+        if engine.kind == KIND_TEXT_SINK:
+            continue
+        argv = build_voice_list_argv(engine)
+        if argv is None or not command_available(engine.voice_list_cmd):
+            print(f"SELFTEST INFO: {engine.id} 미설치 ({engine.setup_hint})")
+            continue
+        try:
+            out = subprocess.run(
+                argv, capture_output=True, text=True, timeout=10, env=_child_env()
+            ).stdout
+            voices = engine.voice_parser(out)
+        except (OSError, subprocess.SubprocessError) as err:
+            print(f"SELFTEST INFO: {engine.id} 음성 목록 실패 — {err}")
+            continue
+        export_ready = command_available(engine.export_cmd)
+        print(
+            f"SELFTEST INFO: {engine.id} 음성 {len(voices)}개, "
+            f"내보내기 {'가능' if export_ready else '불가(모델 없음)'}"
+        )
 
 
 def main() -> int:

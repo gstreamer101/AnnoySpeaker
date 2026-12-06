@@ -29,7 +29,7 @@ from pathlib import Path
 RULES: list[tuple[str, str, list[str]]] = [
     ("plugin", "LGPL-2.1-or-later", ["*.c", "*.h", "*.m", "meson.build"]),
     ("gui",    "MIT",               ["*.py", "*.spec"]),
-    ("tools",  "MIT",               ["*.m", "*.c", "*.h", "Makefile"]),
+    ("tools",  "MIT",               ["*.m", "*.c", "*.h", "Makefile", "*.py", "*.sh"]),
     ("tests",  "MIT",               ["*.py"]),
 ]
 

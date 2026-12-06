@@ -7,6 +7,10 @@
 정렬하고 기본 선택을 고르는 순수 함수. main.py의 _populate_voices가 도구 실행
 (subprocess)과 콤보박스 배선만 맡고, 판단 로직은 여기로 분리해 단위 테스트한다.
 
+엔진마다 쓰는 정책이 다르다(gui/engines.py가 엔진별로 고른다):
+- AVSpeech: parse_voice_list + pick_default_voice (아래 필터 규칙)
+- Higgs:    parse_voice_list_all + pick_first_voice (필터 없음, 출력 순서)
+
 필터 규칙의 배경은 dev-log 13 참고:
 - 노출 1: 사용자가 받은 고품질 음성(enhanced/premium) — 이름 하드코딩 없이 등급으로
 - 노출 2: 항상 탑재되는 baseline(Samantha/Yuna) — 빈 목록 방지
@@ -47,6 +51,27 @@ def parse_voice_list(stdout: str) -> list[Voice]:
             voices.append((lang, name, ident, quality))
     voices.sort(key=lambda v: (v[0], v[1].lower()))
     return voices
+
+
+def parse_voice_list_all(stdout: str) -> list[Voice]:
+    """`--list-voices` 출력을 필터 없이 파싱 — 도구가 출력한 순서 그대로.
+
+    AVSpeech식 품질 필터가 의미 없는 엔진용(예: Higgs — 음성 = 사용자가 둔
+    참조 클립이라 전부 보여야 함). 필드가 4개 미만인 줄만 무시한다.
+    """
+    voices: list[Voice] = []
+    for line in stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 4:
+            continue
+        ident, name, lang, quality = parts[0], parts[1], parts[2], parts[3]
+        voices.append((lang, name, ident, quality))
+    return voices
+
+
+def pick_first_voice(voices: list[Voice]) -> str | None:
+    """첫 음성의 identifier (없으면 None). 도구가 기본을 맨 앞에 두는 엔진용."""
+    return voices[0][2] if voices else None
 
 
 def pick_default_voice(voices: list[Voice]) -> str | None:

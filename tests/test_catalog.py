@@ -22,6 +22,7 @@ _CATALOGUED_FILES = [
     "test_textproc.py",
     "test_voices.py",
     "test_engines.py",
+    "test_higgs_worker.py",
     "test_plugin_cli.py",
 ]
 

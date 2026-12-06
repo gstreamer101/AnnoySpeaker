@@ -137,6 +137,7 @@ GStreamer/AVSpeech·PySide6 없이 돌며 1초 내 끝납니다.
 - `gui/textproc.py` — 전처리, 읽기 문자열+offset_map, 속도 곡선 (`tests/test_textproc.py`)
 - `gui/voices.py` — `--list-voices` 파싱·필터·기본 선택 (`tests/test_voices.py`)
 - `gui/engines.py` — 엔진 레지스트리·엔진별 정책·내보내기 CLI 계약(argv·진행률 줄) (`tests/test_engines.py`)
+- `tools/higgs-tts/higgs_tts.py` — Higgs worker의 순수 로직(청크 분할·음성 폴더·후처리 명령·코덱 텐서) (`tests/test_higgs_worker.py`, 모델 없이)
 - 네이티브 도구/플러그인 — `kb-tts-export` m4a 내보내기, `gst-inspect` 속성 (`tests/test_plugin_cli.py`). **도구·GStreamer가 없는 환경에서는 자동 skip**되고, macOS에서 빌드 후 실행됩니다.
 
 **테스트를 추가/변경하면 `tests/README.md`의 표도 함께 갱신**해 주세요(추가 방법은 그 문서의 "테스트 케이스를 추가하는 법" 참고).

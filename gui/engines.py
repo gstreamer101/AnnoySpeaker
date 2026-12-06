@@ -13,6 +13,7 @@ Balabolka가 SAPI4 / SAPI5 / MS Speech Platform을 갈아끼우듯, AnnoySpeaker
 - voice_parser / default_voice_picker:
                    음성 목록 출력의 필터·정렬과 기본 선택 규칙 (엔진마다 다름)
 - rate_mapper:     UI 속도 배율(0.0~2.0x) → 엔진이 받는 rate 값
+- setup_hint:      미설치·미빌드일 때 사용자에게 보여줄 안내
 
 명령을 "실행 파일 경로 하나"가 아니라 argv 접두(tuple)로 두는 이유: Python
 worker 같은 엔진은 `(인터프리터, 스크립트)`처럼 여러 토큰으로 실행된다.
@@ -29,7 +30,8 @@ main.py는 이 데이터만 보고 동작하므로, 엔진 추가 = ENGINES에 �
             "Encoding <N> chunk(s) ..."  — 시작, 총 청크 수 확정
             "  ... <i>/<N> chunks"        — 청크마다 1줄 (fflush)
             "Converting WAV ..."          — 마지막 m4a 인코딩 단계 시작
-  임시:   <file.m4a>.tmp.wav — 취소(kill) 시 GUI가 <file.m4a>와 함께 지운다.
+  임시:   <file.m4a>.tmp 로 시작하는 이름만 쓴다(예: .tmp.wav). 취소(kill) 시
+          GUI가 <file.m4a>와 <file.m4a>.tmp* 를 지운다.
   exit:   0 = 성공, 그 외 = 실패
 
 음성 목록 계약:
@@ -39,23 +41,31 @@ main.py는 이 데이터만 보고 동작하므로, 엔진 추가 = ENGINES에 �
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
 
 from textproc import ui_speed_to_rate
-from voices import Voice, parse_voice_list, pick_default_voice
+from voices import (
+    Voice,
+    parse_voice_list,
+    parse_voice_list_all,
+    pick_default_voice,
+    pick_first_voice,
+)
 
 # ---- 재생 방식(kind) --------------------------------------------------------
 #
-# text-sink: GStreamer 파이프라인 `filesrc ! capsfilter(text) ! <sink_element>`.
-#            sink가 텍스트를 받아 직접 합성·발화하고, 일시정지/재개 액션
-#            시그널과 단어 범위 버스 메시지("annoyspeaker-word")를 제공한다.
-#            (AVSpeech의 macttssink)
-# 다음 kind(예: PCM을 받아 appsrc로 재생하는 신경망 엔진)는 이슈 #70 3단계에서
-# 플레이어와 함께 추가한다.
+# text-sink:  GStreamer 파이프라인 `filesrc ! capsfilter(text) ! <sink_element>`.
+#             sink가 텍스트를 받아 직접 합성·발화하고, 일시정지/재개 액션
+#             시그널과 단어 범위 버스 메시지("annoyspeaker-word")를 제공한다.
+#             (AVSpeech의 macttssink)
+# pcm-stream: 엔진 worker가 문장 단위 PCM을 만들고 GUI가 appsrc로 재생한다
+#             (Higgs). 플레이어는 이슈 #70 3단계에서 구현 — 그 전까진 ▶ 비활성.
 KIND_TEXT_SINK = "text-sink"
+KIND_PCM_STREAM = "pcm-stream"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -66,6 +76,7 @@ class Engine:
                     (그 외 kind는 None)
     export_cmd:     None = m4a 내보내기 미지원
     voice_list_cmd: None = 음성 열거 미지원 (드롭다운에 "시스템 기본"만)
+    setup_hint:     명령이 있는데 실행할 수 없을 때(미설치·미빌드) 보여줄 안내
     """
 
     id: str
@@ -77,14 +88,52 @@ class Engine:
     voice_parser: Callable[[str], list[Voice]]
     default_voice_picker: Callable[[list[Voice]], str | None]
     rate_mapper: Callable[[float], float]
+    setup_hint: str | None
 
 
-def make_engines(avspeech_tool: Path) -> list[Engine]:
+@dataclass(frozen=True)
+class HiggsInstall:
+    """Higgs TTS 3 엔진 설치 위치 (tools/higgs-tts/setup.sh가 만드는 구조).
+
+    home:   설치 루트 (기본 ~/Library/Application Support/AnnoySpeaker/higgs)
+    script: worker 스크립트 higgs_tts.py (.app 번들 또는 저장소 tools/)
+    """
+
+    home: Path
+    script: Path
+
+    @property
+    def python(self) -> Path:
+        return self.home / "venv" / "bin" / "python"
+
+    @property
+    def model_dir(self) -> Path:
+        return self.home / "models" / "higgs-tts-3-4b"
+
+    @property
+    def voices_dir(self) -> Path:
+        return self.home / "voices"
+
+
+# Higgs 속도 배율 범위. 후처리(soundtouch tempo)라 0은 불가 — UI 0.0~0.5x는
+# 0.5x로 묶는다. 배율이 곧 속도라 AVSpeech 같은 비선형 압축은 없다.
+HIGGS_MIN_SPEED = 0.5
+HIGGS_MAX_SPEED = 2.0
+
+
+def higgs_speed(ui_x: float) -> float:
+    """UI 속도 배율 → Higgs worker의 --rate(템포 배율)."""
+    return min(HIGGS_MAX_SPEED, max(HIGGS_MIN_SPEED, ui_x))
+
+
+def make_engines(avspeech_tool: Path, higgs: HiggsInstall) -> list[Engine]:
     """엔진 레지스트리를 만든다. 콤보박스는 이 순서대로 채워진다.
 
     도구 경로는 실행 환경(.app 번들 / 개발 모드)에 따라 main.py가 정해 넘긴다.
     """
     tool = str(avspeech_tool)
+    py, script = str(higgs.python), str(higgs.script)
+    model, voices_dir = str(higgs.model_dir), str(higgs.voices_dir)
     return [
         Engine(
             id="avspeech",
@@ -101,6 +150,26 @@ def make_engines(avspeech_tool: Path) -> list[Engine]:
             default_voice_picker=pick_default_voice,
             # AVSpeech rate는 0.5 위 구간이 급격해 비선형 압축 (dev-log 05).
             rate_mapper=ui_speed_to_rate,
+            setup_hint="kb-tts-export가 빌드되지 않았습니다 — ./scripts/setup-dev.sh (BUILD.md)",
+        ),
+        Engine(
+            # Boson AI Higgs TTS 3 (4B) — MLX 6비트, 자체 venv의 worker로 실행
+            # (이슈 #70, dev-log 20). 가중치는 비상업 라이선스라 번들하지 않고
+            # 사용자가 setup.sh로 설치한다.
+            id="higgs",
+            display_name="Higgs TTS 3 (4B · 신경망 · 로컬)",
+            kind=KIND_PCM_STREAM,
+            sink_element=None,
+            export_cmd=(py, script, "export", "--model", model, "--voices-dir", voices_dir),
+            voice_list_cmd=(py, script, "voices", "--voices-dir", voices_dir),
+            # 음성 = 사용자가 둔 참조 클립 전부 (AVSpeech식 품질 필터 없음)
+            voice_parser=parse_voice_list_all,
+            default_voice_picker=pick_first_voice,
+            rate_mapper=higgs_speed,
+            setup_hint=(
+                "Higgs TTS 3가 설치되지 않았습니다 — 터미널에서 "
+                "tools/higgs-tts/setup.sh 실행 (tools/higgs-tts/README.md)"
+            ),
         ),
     ]
 
@@ -146,6 +215,21 @@ def build_export_argv(
     if voice:
         argv += ["--voice", voice]
     return argv
+
+
+def export_temp_files(out_path: Path) -> list[Path]:
+    """내보내기 계약의 임시 파일(<out>.tmp*) 목록 — 취소 시 정리용.
+
+    파일 이름의 유니코드 정규화와 무관하게 찾는다. macOS CoreFoundation 기반
+    도구(afconvert, AVAudioFile — kb-tts-export 포함)는 한글 이름을 NFD(자모
+    분리)로 만들고 Python은 NFC로 만들어서, 단순 glob은 한쪽을 놓친다.
+    """
+    prefix = unicodedata.normalize("NFC", out_path.name) + ".tmp"
+    try:
+        entries = list(out_path.parent.iterdir())
+    except OSError:
+        return []
+    return sorted(p for p in entries if unicodedata.normalize("NFC", p.name).startswith(prefix))
 
 
 def build_voice_list_argv(engine: Engine) -> list[str] | None:

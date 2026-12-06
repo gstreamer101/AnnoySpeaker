@@ -85,7 +85,27 @@ License:        Apple system framework; usage governed by the Apple
                 for it.
 
 
-§ 4. References (design inspiration, no source code copied)
+§ 4. Higgs TTS 3 (Boson AI) and mlx-audio — optional engine
+-----------------------------------------------------------
+
+Used by:        `tools/higgs-tts/` (optional second TTS engine). The
+                worker script runs in a separate, user-created virtual
+                environment; `gui/` only launches it as a subprocess.
+Distribution:   NOT distributed by us. Neither the model weights nor
+                mlx-audio / MLX are vendored in this repository or bundled
+                inside the `.app`. `tools/higgs-tts/setup.sh` downloads
+                them on the user's machine only after the user accepts the
+                model license.
+Model license:  Boson Higgs TTS 3 Research and Non-Commercial License
+                (bosonai/higgs-tts-3-4b). Research and non-commercial use
+                only; non-consensual voice cloning is prohibited.
+                  https://huggingface.co/bosonai/higgs-tts-3-4b/blob/main/LICENSE
+                Built with Higgs TTS 3 licensed from Boson AI USA, Inc.
+mlx-audio:      MIT License — https://github.com/Blaizzy/mlx-audio
+MLX:            MIT License — https://github.com/ml-explore/mlx
+
+
+§ 5. References (design inspiration, no source code copied)
 -----------------------------------------------------------
 
 The following project was studied while designing AnnoySpeaker's macttssink
