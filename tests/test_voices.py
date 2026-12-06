@@ -9,7 +9,7 @@
 
 from __future__ import annotations
 
-from voices import parse_voice_list, pick_default_voice
+from voices import parse_voice_list, parse_voice_list_all, pick_default_voice, pick_first_voice
 
 # id\tname\tlang\tquality 형식의 가상 --list-voices 출력.
 # 포함돼야: Yuna(baseline), Yuna (Premium)(premium), Samantha(baseline), Ava(enhanced)
@@ -81,3 +81,25 @@ def test_pick_default_none_when_no_yuna():
     no_yuna = "com.apple.voice.compact.en-US.Samantha\tSamantha\ten-US\tdefault"
     voices = parse_voice_list(no_yuna)
     assert pick_default_voice(voices) is None
+
+
+# ---- 필터 없는 정책 (Higgs: 음성 = 사용자가 둔 참조 클립) ---------------------
+
+
+def test_parse_all_keeps_every_valid_line_in_tool_order():
+    voices = parse_voice_list_all(SAMPLE)
+    # 품질·언어 필터 없이 형식이 맞는 6줄 전부, 도구가 출력한 순서 그대로
+    assert [name for _lang, name, _i, _q in voices] == [
+        "Yuna",
+        "Yuna (Premium)",
+        "Samantha",
+        "Ava (Enhanced)",
+        "Kyoko",
+        "Bad News",
+    ]
+
+
+def test_pick_first_voice():
+    voices = parse_voice_list_all("v2\t목소리 2\tko-KR\treference\nv1\t목소리 1\tko-KR\treference")
+    assert pick_first_voice(voices) == "v2"
+    assert pick_first_voice([]) is None

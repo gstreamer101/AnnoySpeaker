@@ -27,7 +27,9 @@ a = Analysis(
         ('../tools/kb-tts-export/kb-tts-export', 'tools/kb-tts-export'),
     ]
     + gi_binaries,
-    datas=gi_datas,
+    # Higgs TTS 3 worker 스크립트 — .app 밖의 자체 venv Python이 실행하는 데이터
+    # 파일이다(#73). venv·모델은 크고 비상업 라이선스라 번들하지 않는다.
+    datas=gi_datas + [('../tools/higgs-tts/higgs_tts.py', 'tools/higgs-tts')],
     hiddenimports=gi_hiddenimports,
     hookspath=[],
     hooksconfig={},

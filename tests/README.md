@@ -23,6 +23,8 @@ pytest                  # 저장소 루트에서 (또는: gui/.venv/bin/python -
 | 텍스트 전처리·읽기 문자열·offset_map·속도 곡선 | ✅ 단위 테스트 | 순수 로직(백엔드 무관) |
 | 음성 목록 파싱·필터·기본 선택 | ✅ 단위 테스트 | 순수 로직 |
 | 엔진 레지스트리·내보내기 CLI 계약(argv·진행률 줄) | ✅ 단위 테스트 | 순수 로직 |
+| Higgs worker 순수 로직(청크 분할·음성 폴더·후처리 명령·코덱 텐서) | ✅ 단위 테스트 | 모델 없이 검증 가능한 부분 |
+| Higgs 실제 합성(m4a 품질·속도) | ❌ 수동 | 모델(3.8GB)·Apple GPU 필요 |
 | m4a 내보내기, 플러그인 속성 | ✅ CLI 테스트 (있을 때) | `kb-tts-export`는 **오프라인 합성**이라 헤드리스 가능 |
 | 실제 **재생·발음·일시정지·단어 하이라이트** | ❌ 수동 | AVSpeechSynthesizer 라이브 재생은 헤드리스에서 소리·콜백이 안 나옴 |
 
@@ -70,6 +72,8 @@ pytest                  # 저장소 루트에서 (또는: gui/.venv/bin/python -
 | `test_pick_default_prefers_highest_quality_yuna` | 기본 선택 | 이름이 Yuna로 시작하는 음성 중 최고 품질(premium>enhanced>default) |
 | `test_pick_default_falls_back_to_compact_yuna` | 기본 선택 | 프리미엄이 없으면 compact Yuna |
 | `test_pick_default_none_when_no_yuna` | 기본 선택 | Yuna가 없으면 `None`(첫 항목으로 폴백) |
+| `test_parse_all_keeps_every_valid_line_in_tool_order` | 필터 없는 정책(Higgs, #73) | 품질·언어 필터 없이 형식 맞는 줄 전부, 도구 출력 순서 그대로 |
+| `test_pick_first_voice` | 필터 없는 정책(Higgs, #73) | 첫 음성 id, 빈 목록이면 `None` |
 
 ## B2. 엔진 레지스트리 / 내보내기 CLI 계약 — `tests/test_engines.py`
 
@@ -87,6 +91,33 @@ pytest                  # 저장소 루트에서 (또는: gui/.venv/bin/python -
 | `test_command_available_checks_absolute_path_tokens` | 명령 실행 가능 판정 | 절대 경로 토큰이 모두 존재해야 True, 플래그는 무시, `None`/빈 값/경로 없음은 False |
 | `test_parse_export_progress_contract_lines` | 진행률 줄 해석 | kb-tts-export 실제 형식 `Encoding N chunk(s)`·`... i/N chunks`·`Converting WAV`를 start/chunk/encode로 |
 | `test_parse_export_progress_ignores_other_lines` | 진행률 줄 해석 | `Saved:`·경고·에러 줄은 `None`(진행률 아님) |
+| `test_export_temp_files_ignores_unicode_normalization` | 취소 시 임시 파일 정리(#73) | `<out>.tmp*`를 NFC/NFD 이름 모두 찾음(macOS 도구는 한글 이름을 NFD로 만듦), 결과 파일·다른 파일은 제외 |
+| `test_higgs_engine_contract` | Higgs 엔진 데이터(#73) | kind `pcm-stream`·sink 없음, 음성 정책은 필터 없음/첫 음성, 속도는 `higgs_speed`, 설치 안내(`setup.sh`) 있음 |
+| `test_higgs_commands_use_install_paths` | Higgs 명령 | 내보내기·음성 목록 argv가 설치 경로(venv Python·스크립트·모델·음성 폴더) + 하위명령으로 시작 |
+| `test_higgs_available_only_when_fully_installed` | Higgs 설치 판정 | venv·스크립트·음성 폴더·모델이 모두 있어야 내보내기 가능, 음성 목록은 모델 없이도 가능 |
+| `test_higgs_speed_is_linear_and_clamped` | Higgs 속도 매핑 | UI 배율 그대로(선형), 0.5~2.0으로 제한(템포 0 불가) |
+
+## B3. Higgs TTS 3 worker — `tests/test_higgs_worker.py`
+
+대상: `tools/higgs-tts/higgs_tts.py`의 순수 로직 (mlx 없이 검증, #73). 최상위가 표준 라이브러리만 import해서 Linux CI에서도 돈다. bf16 변환만 numpy가 없으면 skip.
+
+| 테스트 | 검증 대상 기능 | 정상 동작(기대) |
+|---|---|---|
+| `test_split_chunks_empty_input` | 청크 분할 | 빈/공백 입력은 `[]` |
+| `test_split_chunks_merges_short_sentences` | 청크 분할 | 짧은 문장들은 한 청크로 합침(생성 호출 수 절감) |
+| `test_split_chunks_respects_max_and_keeps_every_letter` | 청크 분할 (긴 글) | 모든 청크 ≤ 150자, 글자·숫자는 하나도 잃지 않음 |
+| `test_split_chunks_cuts_overlong_sentence_at_spaces` | 청크 분할 | 종결부호 없는 긴 문장은 공백에서 잘라 단어를 보존 |
+| `test_split_chunks_forces_cut_without_spaces` | 청크 분할 | 공백 없는 긴 문자열은 최대 길이로 강제 분할 |
+| `test_split_chunks_drops_punctuation_only_pieces` | 청크 분할 | 부호만 있는 조각은 버림(모델 오동작 방지) |
+| `test_frame_limit_scales_with_length_and_caps` | 생성 상한 | 글자 수에 비례, 최대 2048프레임(헛소리 폭주 방지) |
+| `test_list_voices_reads_reference_folders` | 참조 음성 폴더 | `ref.wav`+`ref.txt` 있는 폴더만, id순, meta 없거나 깨지면 name=id·lang=multi |
+| `test_list_voices_missing_dir_is_empty` | 참조 음성 폴더 | 폴더가 없으면 `[]` |
+| `test_cli_voices_prints_contract_lines` | 음성 목록 계약 | `voices --list-voices`가 `id\tname\tlang\tquality` 줄 출력, 이름 속 탭은 공백 |
+| `test_cli_export_rejects_empty_stdin` | 내보내기 계약 | 빈 입력은 모델을 불러오기 전에 exit 1 + `empty text` |
+| `test_needs_postprocess_only_when_tempo_or_pitch_changes` | 후처리 판단 | 속도·음높이가 1.0이면 후처리 생략 |
+| `test_postprocess_argv_passes_spaced_paths_as_single_tokens` | 후처리 명령 | 공백 있는 경로도 한 토큰, `pitch tempo=… pitch=…` 형식 |
+| `test_read_safetensors_prefixed_reads_only_prefix` | 코덱 텐서 읽기 | 접두가 맞는 텐서만 (dtype, shape, bytes)로 |
+| `test_tensor_to_f32_expands_bf16_and_keeps_shape` | bf16 → fp32 | 값·shape 보존, 미지원 dtype은 `ValueError` (numpy 없으면 skip) |
 
 ## C. 플러그인 / 네이티브 도구 — `tests/test_plugin_cli.py`
 

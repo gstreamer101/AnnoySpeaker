@@ -22,9 +22,12 @@ from pathlib import Path
 import pytest
 
 # gui/ 를 import 경로에 추가 (textproc / voices / engines)
-_GUI_DIR = Path(__file__).resolve().parent.parent / "gui"
-if str(_GUI_DIR) not in sys.path:
-    sys.path.insert(0, str(_GUI_DIR))
+# + Higgs worker(tools/higgs-tts/higgs_tts.py) — 최상위는 표준 라이브러리만
+#   import하므로 mlx 없이도 순수 함수를 테스트할 수 있다.
+_ROOT = Path(__file__).resolve().parent.parent
+for _dir in (_ROOT / "gui", _ROOT / "tools" / "higgs-tts"):
+    if str(_dir) not in sys.path:
+        sys.path.insert(0, str(_dir))
 
 _DATA = Path(__file__).resolve().parent / "data"
 

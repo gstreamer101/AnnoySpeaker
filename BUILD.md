@@ -124,6 +124,16 @@ make
 
 별도의 외부 의존성이 없습니다(`Foundation` / `AVFoundation` 시스템 프레임워크만 사용). Xcode Command Line Tools만 설치되어 있으면 빌드됩니다.
 
+### 4.1 (선택) Higgs TTS 3 엔진 설치
+
+두 번째 엔진인 Boson AI **Higgs TTS 3 (4B)** 신경망 TTS는 빌드가 아니라 **설치**합니다. 가중치가 비상업 라이선스라 저장소·`.app`에 포함되지 않으며, 설치 스크립트가 동의를 받고 자체 venv·6비트 모델·기본 목소리를 사용자 폴더에 만듭니다(Apple Silicon 전용, 디스크 약 15GB).
+
+```bash
+tools/higgs-tts/setup.sh
+```
+
+설치하지 않아도 엔진 콤보박스에 항목은 보이며, 고르면 설치 안내가 나옵니다. 자세한 내용은 [`tools/higgs-tts/README.md`](tools/higgs-tts/README.md).
+
 ---
 
 ## 5. 동작 확인
