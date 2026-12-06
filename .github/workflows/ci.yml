@@ -50,7 +50,7 @@ jobs:
       - name: py_compile (Python syntax smoke)
         # *.spec 파일은 PyInstaller 전역 함수(Analysis 등) 때문에 제외.
         # py_compile은 import를 실행하지 않으므로 PySide6 없이도 문법 검사 가능.
-        run: python -m py_compile gui/main.py gui/textproc.py gui/voices.py gui/engines.py tools/higgs-tts/higgs_tts.py
+        run: python -m py_compile gui/main.py gui/textproc.py gui/voices.py gui/engines.py gui/pcmplayer.py tools/higgs-tts/higgs_tts.py
 
       - name: SPDX header integrity
         # 모든 소스에 SPDX 헤더가 있는지 + 디렉터리별 라이선스와 ID가

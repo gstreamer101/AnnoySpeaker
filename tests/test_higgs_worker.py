@@ -14,6 +14,7 @@ from __future__ import annotations
 import io
 import json
 import struct
+from pathlib import Path
 
 import pytest
 
@@ -201,3 +202,84 @@ def test_tensor_to_f32_expands_bf16_and_keeps_shape():
     assert arr.tolist() == [[1.0, -2.0]]
     with pytest.raises(ValueError):
         higgs_tts.tensor_to_f32("I8", [1], b"\x01")
+
+
+# ---- 문장 span / 상주(serve) 프로토콜 (#75) -------------------------------------
+
+
+def test_sentence_spans_point_into_original_text():
+    text = "  첫 문장.   두 번째\n문장!  “셋?”  "
+    spans = higgs_tts.sentence_spans(text)
+    assert [text[s:e] for s, e in spans] == ["첫 문장.", "두 번째\n문장!", "“셋?”"]
+    assert [higgs_tts.chunk_text(text, sp) for sp in spans] == split_chunks(text)
+    assert all(a[1] <= b[0] for a, b in zip(spans, spans[1:], strict=False))  # 겹치지 않음
+
+
+class _FakeModel:
+    sample_rate = 100  # 무음 간격 0.25초 = 25샘플 = 50바이트
+
+    def encode_reference_audio(self, path):
+        return f"codes:{Path(path).parent.name}"
+
+
+def _fake_parts(model, text, *, ref_kw, temperature, top_k, seed, should_stop):
+    np = pytest.importorskip("numpy")
+    assert ref_kw["ref_audio_codes"] == "codes:v1" and (temperature, top_k) == (0.8, 50)
+    for n in (3, 2):  # 문장마다 조각 두 개
+        if should_stop():
+            return
+        yield np.zeros(n, dtype=np.float32)
+
+
+def _serve(tmp_path, lines):
+    from engines import FrameReader
+
+    pytest.importorskip("numpy")
+    _voice(tmp_path, "v1")
+    out = io.BytesIO()
+    inp = io.BytesIO(b"".join(json.dumps(x).encode() + b"\n" for x in lines))
+    higgs_tts.serve_loop(
+        _FakeModel(), tmp_path, inp, out, seed=1, temperature=0.8, top_k=50, parts_fn=_fake_parts
+    )
+    return FrameReader().feed(out.getvalue())
+
+
+def test_serve_streams_parts_then_final_per_sentence(tmp_path):
+    frames = _serve(
+        tmp_path,
+        [
+            {"cmd": "plan", "job": 1, "text": "하나. 둘.", "voice": "v1"},
+            {"cmd": "gen", "job": 1, "index": 0},
+            {"cmd": "gen", "job": 1, "index": 1},
+            {"cmd": "quit"},
+        ],
+    )
+    got = [(h["event"], h.get("index"), h.get("final"), len(p)) for h, p in frames]
+    assert got == [
+        ("ready", None, None, 0),
+        ("plan", None, None, 0),
+        ("audio", 0, False, 6),  # 3샘플 × 2바이트
+        ("audio", 0, False, 4),
+        ("audio", 0, True, 50),  # 문장 사이 무음
+        ("audio", 1, False, 6),
+        ("audio", 1, False, 4),
+        ("audio", 1, True, 0),  # 마지막 문장은 무음 없음
+    ]
+    assert frames[1][0]["spans"] == [[0, 3], [4, 6]] and frames[1][0]["voice"] == "v1"
+
+
+def test_serve_cancel_and_errors(tmp_path):
+    frames = _serve(
+        tmp_path,
+        [
+            {"cmd": "plan", "job": 7, "text": "하나.", "voice": "v1"},
+            {"cmd": "cancel", "job": 7},  # 응답 없음 — 생성 중인 job 7을 멈춤
+            {"cmd": "gen", "job": 7, "index": 0},
+            {"cmd": "gen", "job": 99, "index": 0},  # 모르는 job
+            {"cmd": "nope"},
+        ],  # quit 없이 stdin이 닫혀도 종료
+    )
+    events = [h for h, _p in frames[2:]]
+    assert events[0]["final"] is True and events[0].get("cancelled") is True
+    assert events[1]["event"] == "error" and events[1]["job"] == 99
+    assert events[2]["event"] == "error" and "unknown cmd" in events[2]["message"]

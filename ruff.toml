@@ -43,7 +43,7 @@ ignore = []
 # gui/의 순수 로직 모듈. 앱이 `python main.py`로 돌 때(그리고 tests/의
 # conftest가 gui/를 sys.path에 얹을 때) 최상위 모듈로 import된다. 프로젝트
 # 자신의 모듈이므로 서드파티(PySide6 등)와 섞이지 않게 first-party로 묶는다.
-known-first-party = ["engines", "textproc", "voices", "higgs_tts"]
+known-first-party = ["engines", "pcmplayer", "textproc", "voices", "higgs_tts"]
 
 [format]
 # 문자열 따옴표 통일.

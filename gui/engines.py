@@ -36,10 +36,21 @@ main.py는 이 데이터만 보고 동작하므로, 엔진 추가 = ENGINES에 �
 
 음성 목록 계약:
   <voice_list_cmd...> --list-voices → stdout에 "id\\tname\\tlang\\tquality" 줄들.
+
+스트리밍 worker 계약 (kind = pcm-stream, 재생용 상주 프로세스):
+  <stream_cmd...> 로 띄우면 모델을 한 번 로드하고 요청을 기다린다.
+  stdout: JSON 헤더 한 줄 + 헤더 "bytes"만큼의 바이너리 (FrameReader가 해석)
+            {"event":"ready","sample_rate":N}
+            {"event":"plan","job":J,"spans":[[s,e],...]}   — 문장 위치(입력 좌표)
+            {"event":"audio","job":J,"index":i,"bytes":B} + PCM s16le mono
+            {"event":"error","job":J,"message":"..."}
+  stdin:  JSON 한 줄 요청 — {"cmd":"plan","job":J,"text":T,"voice":V},
+          {"cmd":"gen","job":J,"index":i}, {"cmd":"quit"}. 응답을 받은 뒤 다음 요청.
 """
 
 from __future__ import annotations
 
+import json
 import re
 import unicodedata
 from collections.abc import Callable
@@ -62,8 +73,9 @@ from voices import (
 #             sink가 텍스트를 받아 직접 합성·발화하고, 일시정지/재개 액션
 #             시그널과 단어 범위 버스 메시지("annoyspeaker-word")를 제공한다.
 #             (AVSpeech의 macttssink)
-# pcm-stream: 엔진 worker가 문장 단위 PCM을 만들고 GUI가 appsrc로 재생한다
-#             (Higgs). 플레이어는 이슈 #70 3단계에서 구현 — 그 전까진 ▶ 비활성.
+# pcm-stream: 상주 worker(stream_cmd)가 문장 단위 PCM을 만들고 GUI가 appsrc로
+#             재생한다(Higgs, gui/pcmplayer.py). 프로토콜은 아래 "스트리밍
+#             worker 계약"과 FrameReader.
 KIND_TEXT_SINK = "text-sink"
 KIND_PCM_STREAM = "pcm-stream"
 
@@ -77,6 +89,8 @@ class Engine:
     export_cmd:     None = m4a 내보내기 미지원
     voice_list_cmd: None = 음성 열거 미지원 (드롭다운에 "시스템 기본"만)
     setup_hint:     명령이 있는데 실행할 수 없을 때(미설치·미빌드) 보여줄 안내
+    stream_cmd:     kind가 pcm-stream일 때 상주 worker의 argv (아래 "스트리밍
+                    worker 계약"). 그 외 kind는 None
     """
 
     id: str
@@ -89,6 +103,7 @@ class Engine:
     default_voice_picker: Callable[[list[Voice]], str | None]
     rate_mapper: Callable[[float], float]
     setup_hint: str | None
+    stream_cmd: tuple[str, ...] | None
 
 
 @dataclass(frozen=True)
@@ -151,6 +166,7 @@ def make_engines(avspeech_tool: Path, higgs: HiggsInstall) -> list[Engine]:
             # AVSpeech rate는 0.5 위 구간이 급격해 비선형 압축 (dev-log 05).
             rate_mapper=ui_speed_to_rate,
             setup_hint="kb-tts-export가 빌드되지 않았습니다 — ./scripts/setup-dev.sh (BUILD.md)",
+            stream_cmd=None,
         ),
         Engine(
             # Boson AI Higgs TTS 3 (4B) — MLX 6비트, 자체 venv의 worker로 실행
@@ -162,6 +178,7 @@ def make_engines(avspeech_tool: Path, higgs: HiggsInstall) -> list[Engine]:
             sink_element=None,
             export_cmd=(py, script, "export", "--model", model, "--voices-dir", voices_dir),
             voice_list_cmd=(py, script, "voices", "--voices-dir", voices_dir),
+            stream_cmd=(py, script, "serve", "--model", model, "--voices-dir", voices_dir),
             # 음성 = 사용자가 둔 참조 클립 전부 (AVSpeech식 품질 필터 없음)
             voice_parser=parse_voice_list_all,
             default_voice_picker=pick_first_voice,
@@ -267,3 +284,56 @@ def parse_export_progress(line: str) -> ExportProgress | None:
     if "Converting WAV" in line:
         return ExportProgress("encode", 0, 0)
     return None
+
+
+def playback_ready(engine: Engine, playable_kinds: frozenset[str]) -> bool:
+    """▶를 켤 수 있는지 — GUI에 그 kind의 플레이어가 있고, 상주 worker가 필요한
+    kind면 그 명령이 실행 가능해야 한다(미설치면 False)."""
+    if engine.kind not in playable_kinds:
+        return False
+    return engine.stream_cmd is None or command_available(engine.stream_cmd)
+
+
+class FrameReader:
+    """스트리밍 worker의 stdout(JSON 헤더 줄 + 바이너리)을 프레임 단위로 해석.
+
+    QProcess가 주는 바이트 조각을 임의 경계로 feed()해도 된다. 헤더의 "bytes"가
+    0보다 크면 그만큼의 바이너리가 이어진다. JSON이 아닌 줄은 error 이벤트로
+    바꿔 돌려준다(라이브러리가 stdout에 찍은 잡음 대비).
+    """
+
+    def __init__(self) -> None:
+        self._buf = bytearray()
+        self._pending: dict | None = None
+
+    def feed(self, data: bytes) -> list[tuple[dict, bytes]]:
+        self._buf += data
+        frames: list[tuple[dict, bytes]] = []
+        while True:
+            if self._pending is None:
+                nl = self._buf.find(b"\n")
+                if nl < 0:
+                    break
+                line = bytes(self._buf[:nl])
+                del self._buf[: nl + 1]
+                if not line.strip():
+                    continue
+                try:
+                    header = json.loads(line)
+                    size = int(header.get("bytes", 0))
+                except (ValueError, AttributeError, TypeError):
+                    text = line.decode("utf-8", "replace")
+                    frames.append(({"event": "error", "message": f"프로토콜 오류: {text}"}, b""))
+                    continue
+                if size <= 0:
+                    frames.append((header, b""))
+                    continue
+                self._pending = header
+            size = int(self._pending["bytes"])
+            if len(self._buf) < size:
+                break
+            payload = bytes(self._buf[:size])
+            del self._buf[:size]
+            frames.append((self._pending, payload))
+            self._pending = None
+        return frames

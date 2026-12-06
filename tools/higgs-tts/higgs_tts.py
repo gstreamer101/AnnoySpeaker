@@ -10,6 +10,8 @@ GUI는 gui/engines.py의 계약대로 이 스크립트를 부른다(이슈 #70, 
 하위 명령:
   export      내보내기 CLI 계약 — stdin 텍스트를 m4a로 (kb-tts-export와 같은
               인자·진행률 줄). 문장 단위로 생성해 WAV에 누적한 뒤 afconvert.
+  serve       상주 모드(재생용) — 모델을 한 번 로드해 두고 stdin 요청마다
+              문장 PCM을 stdout으로 스트리밍 (serve_loop에 프로토콜).
   voices      음성 목록 계약 — `--list-voices`로 "id\\tname\\tlang\\tquality".
               음성 = <voices-dir>/<id>/{ref.wav, ref.txt, meta.json} 참조 클립.
   convert     (설치용) 모델을 받아 N비트로 양자화하고 코덱 텐서를 붙인다.
@@ -61,13 +63,24 @@ CHUNK_GAP_S = 0.25
 # 생성 프레임 상한 = 기본 + 글자당. Higgs는 25fps이고 한국어는 초당 6~7자라
 # 글자당 ~4프레임이면 충분 — 10프레임은 2.5배 여유. 모델이 멈추지 않고
 # 헛소리를 이어가는 경우(runaway)를 이 상한이 막는다.
+# 재생(serve)은 문장을 다 만들기 전에 1초(25프레임)씩 흘려보낸다. 코덱 디코더가
+# 비인과 합성곱이라 앞뒤 문맥 12프레임을 겹쳐 디코드하면 통째 디코드와 수치상
+# 같다(실측 SNR 96.7dB; 8프레임은 52dB, 4프레임은 32dB — dev-log 23).
+STREAM_BLOCK_FRAMES = 25
+STREAM_FIRST_BLOCK_FRAMES = 12  # 문장 첫 조각은 0.5초 — 문장이 바뀔 때 공백을 줄임
+STREAM_CONTEXT_FRAMES = 12
+_FADE_IN_S = 0.030  # mlx-audio generate()의 기본 페이드와 같게
+_FADE_OUT_S = 0.015
 _FRAMES_BASE = 75
 _FRAMES_PER_CHAR = 10
 _FRAMES_MAX = 2048
 
-# 문장 = 종결부호(+ 바로 뒤 닫는 따옴표·괄호)까지. 닫는 따옴표가 다음 문장
-# 앞에 붙지 않게 함께 묶는다: “그만 거둘까?” → 한 문장.
-_SENTENCE_RE = re.compile(r".+?(?:[.!?…。！？]+[\"'”’）)\]」』]*|$)")
+# 문장 = 공백 아닌 글자부터 종결부호(+ 바로 뒤 닫는 따옴표·괄호)까지, 또는 끝까지.
+# 닫는 따옴표가 다음 문장 앞에 붙지 않게 함께 묶는다: “그만 거둘까?” → 한 문장.
+# 원문 좌표(span)를 유지하려고 공백 정리 전 텍스트에 직접 적용한다(재생 중
+# 문장 위치 → 하이라이트용).
+_SENTENCE_RE = re.compile(r"\S.*?(?:[.!?…。！？]+[\"'”’）)\]」』]*|\Z)", re.S)
+_WS_RE = re.compile(r"\s+")
 
 
 def eprint(*args: object) -> None:
@@ -77,31 +90,41 @@ def eprint(*args: object) -> None:
 # ---- 순수 함수 (표준 라이브러리만) -------------------------------------------
 
 
-def split_chunks(text: str, max_chars: int = MAX_CHUNK_CHARS) -> list[str]:
-    """텍스트를 생성 단위 청크(= 문장)로 나눈다.
+def sentence_spans(text: str, max_chars: int = MAX_CHUNK_CHARS) -> list[tuple[int, int]]:
+    """텍스트를 생성 단위(= 문장)로 나눈 원문 좌표 [start, end) 목록.
 
-    공백을 정리하고 문장 종결부호(.!?… 등, 뒤따르는 닫는 따옴표 포함) 뒤에서
-    자른다. **문장끼리는 합치지 않는다** — 한 번에 여러 문장을 넣으면 모델이
-    대화 상대를 다른 목소리로 연기한다(MAX_CHUNK_CHARS 주석). 한 문장이
-    max_chars를 넘으면 마지막 공백에서(공백이 너무 앞이면 강제로) 자른다.
-    글자·숫자가 없는 조각(부호만)은 버린다.
+    문장 종결부호(.!?… 등, 뒤따르는 닫는 따옴표 포함) 뒤에서 자른다. **문장끼리는
+    합치지 않는다** — 한 번에 여러 문장을 넣으면 모델이 대화 상대를 다른 목소리로
+    연기한다(MAX_CHUNK_CHARS 주석). 한 문장이 max_chars를 넘으면 마지막 공백에서
+    (공백이 너무 앞이면 강제로) 자른다. 글자·숫자가 없는 조각(부호만)은 버린다.
+    span 양끝에는 공백이 없다.
     """
-    flat = re.sub(r"\s+", " ", text).strip()
-    if not flat:
-        return []
-
-    pieces: list[str] = []
-    for sentence in (m.group(0).strip() for m in _SENTENCE_RE.finditer(flat)):
-        while len(sentence) > max_chars:
-            cut = sentence.rfind(" ", 0, max_chars + 1)
+    spans: list[tuple[int, int]] = []
+    for m in _SENTENCE_RE.finditer(text):
+        s, e = m.span()
+        e = s + len(text[s:e].rstrip())
+        while e - s > max_chars:
+            window = text[s : s + max_chars + 1]
+            cut = max((i for i, ch in enumerate(window) if ch.isspace()), default=-1)
             if cut <= max_chars // 3:
                 cut = max_chars
-            pieces.append(sentence[:cut].strip())
-            sentence = sentence[cut:].strip()
-        if sentence:
-            pieces.append(sentence)
+            spans.append((s, s + len(text[s : s + cut].rstrip())))
+            s += cut
+            while s < e and text[s].isspace():
+                s += 1
+        if s < e:
+            spans.append((s, e))
+    return [(s, e) for s, e in spans if any(ch.isalnum() for ch in text[s:e])]
 
-    return [p for p in pieces if any(ch.isalnum() for ch in p)]
+
+def chunk_text(text: str, span: tuple[int, int]) -> str:
+    """span 구간을 모델 입력용으로 — 연속 공백·줄바꿈을 공백 하나로."""
+    return _WS_RE.sub(" ", text[span[0] : span[1]]).strip()
+
+
+def split_chunks(text: str, max_chars: int = MAX_CHUNK_CHARS) -> list[str]:
+    """텍스트를 생성 단위 청크(= 문장) 문자열로. 규칙은 sentence_spans 참고."""
+    return [chunk_text(text, sp) for sp in sentence_spans(text, max_chars)]
 
 
 def frame_limit(chunk: str) -> int:
@@ -233,7 +256,128 @@ def _generate(model, text: str, **kw):
     return next(model.generate(text=text, max_new_tokens=frame_limit(text), **kw))
 
 
+def stream_generate(
+    model,
+    text: str,
+    *,
+    ref_kw: dict,
+    temperature: float,
+    top_k: int | None,
+    seed: int,
+    block: int = STREAM_BLOCK_FRAMES,
+    first_block: int = STREAM_FIRST_BLOCK_FRAMES,
+    context: int = STREAM_CONTEXT_FRAMES,
+    should_stop=None,
+):
+    """문장 하나를 생성하면서 오디오를 block 프레임씩 내놓는 제너레이터 (float32 numpy).
+
+    mlx-audio 0.6.9 `higgs_audio_v3.Model.generate()`와 같은 루프(같은 seed·샘플링
+    → 같은 코드)를 돌리되, 확정된 프레임을 앞뒤 context 프레임과 겹쳐 디코드해
+    바로 내보낸다. 지연 패턴상 행이 L개면 앞쪽 L-(코드북-1) 프레임이 확정된다.
+    setup.sh가 mlx-audio 버전을 고정하는 이유 — 내부 API에 의존한다.
+    should_stop()이 True가 되면(재생 정지로 취소) 다음 프레임에서 멈춘다.
+    """
+    import mlx.core as mx
+    import numpy as np
+    from mlx_audio.lm.models.cache import make_prompt_cache
+    from mlx_audio.tts.models.higgs_audio_v3.generation import (
+        HiggsSamplerState,
+        reverse_delay_pattern,
+        step,
+    )
+
+    cfg = model.config
+    sr = model.sample_rate
+    mx.random.seed(int(seed))
+    refs = model._normalize_references(**ref_kw)
+    prompt, _ = model._build_prompt_embeddings(text, refs)
+    cache = make_prompt_cache(model)
+    hidden = model.backbone(
+        mx.zeros((1, prompt.shape[1]), dtype=mx.int32), cache=cache, input_embeddings=prompt
+    )
+    last = hidden[:, -1, :]
+    state = HiggsSamplerState(num_codebooks=cfg.audio_num_codebooks)
+    rows: list = []
+    emitted = 0  # 이미 내보낸 원 프레임 수
+    first = True
+    n_in, n_out = int(_FADE_IN_S * sr), int(_FADE_OUT_S * sr)
+
+    def decode_upto(end: int, final: bool):
+        nonlocal emitted, first
+        raw = reverse_delay_pattern(mx.stack(rows, 0).astype(mx.int32))
+        total = raw.shape[0]
+        stop = total if final else min(end, total)
+        if stop <= emitted:
+            return None
+        a, b = max(0, emitted - context), min(total, stop + context)
+        audio = np.array(model._codec.decode(raw[a:b]), dtype=np.float32)
+        hop = audio.shape[0] // (b - a)
+        out = audio[(emitted - a) * hop : (stop - a) * hop].copy()
+        if first and out.size > n_in:
+            out[:n_in] *= np.linspace(0.0, 1.0, n_in, dtype=np.float32)
+            first = False
+        if final and out.size > n_out:
+            out[-n_out:] *= np.linspace(1.0, 0.0, n_out, dtype=np.float32)
+        emitted = stop
+        return out
+
+    for _ in range(frame_limit(text)):
+        if should_stop is not None and should_stop():
+            return
+        codes = step(
+            model._audio_logits(last)[0],
+            state,
+            temperature=float(temperature),
+            top_p=None,
+            top_k=top_k,
+            boc_id=cfg.audio_boc_token_id,
+            eoc_id=cfg.audio_eoc_token_id,
+        )
+        rows.append(codes)
+        if state.generation_done:
+            break
+        ready = len(rows) - cfg.audio_num_codebooks + 1  # 확정된 프레임 수
+        size = first_block if emitted == 0 else block
+        if ready - emitted >= size + context:
+            chunk = decode_upto(emitted + size, final=False)
+            if chunk is not None:
+                yield chunk
+        last = model.backbone(
+            mx.zeros((1, 1), dtype=mx.int32),
+            cache=cache,
+            input_embeddings=model._embed_audio_codes(codes)[None],
+        )[:, -1, :]
+
+    if len(rows) >= cfg.audio_num_codebooks:
+        tail = decode_upto(0, final=True)
+        if tail is not None:
+            yield tail
+
+
 # ---- 하위 명령 ---------------------------------------------------------------
+
+
+def _voice_refs(model, voices_dir: Path, requested: str | None, cache: dict | None = None):
+    """참조 음성 해석 → (voice_id, generate()용 ref 인자, 경고 문구 또는 None).
+
+    requested가 없으면 첫 음성. 찾지 못하면 참조 없이 생성한다(문장마다 목소리가
+    바뀜 — 경고로 알림). cache에 voice_id별 인코딩 결과를 보관해 재사용한다.
+    """
+    voices = list_voices(voices_dir)
+    voice_id = requested or (voices[0][0] if voices else None)
+    vdir = voices_dir / voice_id if voice_id else None
+    if vdir is None or not (vdir / "ref.wav").is_file():
+        warning = f"voice '{voice_id}' not found — 참조 없이 생성(문장마다 목소리가 바뀜)"
+        return voice_id, {}, warning
+    if cache is not None and voice_id in cache:
+        return voice_id, cache[voice_id], None
+    ref_kw = {
+        "ref_audio_codes": model.encode_reference_audio(str(vdir / "ref.wav")),
+        "ref_text": (vdir / "ref.txt").read_text(encoding="utf-8").strip(),
+    }
+    if cache is not None:
+        cache[voice_id] = ref_kw
+    return voice_id, ref_kw, None
 
 
 def cmd_voices(args: argparse.Namespace) -> int:
@@ -255,25 +399,18 @@ def cmd_export(args: argparse.Namespace) -> int:
         return 1
 
     voices = list_voices(voices_dir)
-    voice_id = args.voice or (voices[0][0] if voices else None)
+    shown_voice = args.voice or (voices[0][0] if voices else "(none)")
     eprint(
         f"Encoding {len(chunks)} chunk(s) → {out} (rate={args.rate:.2f} "
-        f"pitch={args.pitch:.2f} volume={args.volume:.2f} voice={voice_id or '(none)'})"
+        f"pitch={args.pitch:.2f} volume={args.volume:.2f} voice={shown_voice})"
     )
     for p in (out, raw_wav, proc_wav):
         p.unlink(missing_ok=True)
 
     model = _load_model(Path(args.model))
-
-    ref_kw: dict = {}
-    if voice_id and (voices_dir / voice_id / "ref.wav").is_file():
-        vdir = voices_dir / voice_id
-        ref_kw = {
-            "ref_audio_codes": model.encode_reference_audio(str(vdir / "ref.wav")),
-            "ref_text": (vdir / "ref.txt").read_text(encoding="utf-8").strip(),
-        }
-    else:
-        eprint(f"Warning: voice '{voice_id}' not found — 참조 없이 생성(문장마다 목소리가 바뀜)")
+    _voice_id, ref_kw, warning = _voice_refs(model, voices_dir, args.voice)
+    if warning:
+        eprint(f"Warning: {warning}")
 
     gap = b"\x00\x00" * int(model.sample_rate * CHUNK_GAP_S)
     with _open_wav(raw_wav, model.sample_rate) as w:
@@ -302,6 +439,166 @@ def cmd_export(args: argparse.Namespace) -> int:
         p.unlink(missing_ok=True)
     eprint(f"Saved: {out}")
     return 0
+
+
+def serve_loop(
+    model,
+    voices_dir: Path,
+    inp,
+    out,
+    *,
+    seed: int,
+    temperature: float,
+    top_k: int,
+    parts_fn=None,
+):
+    """상주(serve) 모드 요청 처리 — 모델과 입출력을 주입받는다(가짜 모델로 테스트).
+
+    프로토콜 (gui/pcmplayer.py가 클라이언트, gui/engines.FrameReader가 파서):
+      worker → GUI: JSON 헤더 한 줄 + 헤더의 "bytes"만큼 이어지는 바이너리
+        {"event":"ready","sample_rate":24000}                  모델 로드 완료
+        {"event":"plan","job":J,"spans":[[s,e],...],"voice":V} 문장 위치(입력 좌표)
+        {"event":"audio","job":J,"index":i,"final":false,"bytes":N} + PCM s16le mono
+                     — 문장 생성 중 ~1초씩 (stream_generate)
+        {"event":"audio","job":J,"index":i,"final":true,"bytes":N}
+                     — 문장 끝 표시 (+ 다음 문장 전 무음; 마지막 문장은 0바이트)
+        {"event":"error","job":J,"message":"..."}
+      GUI → worker: JSON 한 줄
+        {"cmd":"plan","job":J,"text":T,"voice":V}  /  {"cmd":"gen","job":J,"index":i}
+        {"cmd":"cancel","job":J}  — 응답 없음. 생성 중인 J를 다음 프레임에서 멈추고
+                                    그 문장의 final(cancelled)을 보낸다.
+        {"cmd":"quit"}  (stdin이 닫혀도 종료)
+    plan/gen은 한 번에 하나씩(GUI가 응답을 받은 뒤 다음 요청). cancel만 생성
+    도중에 끼어들 수 있도록 stdin은 별도 스레드가 읽는다. 문장 i의 seed는
+    seed + i라 같은 텍스트·음성이면 내보내기(export)와 같은 소리가 난다.
+    parts_fn: 테스트용 주입 — 기본은 stream_generate.
+    """
+    import queue
+    import threading
+
+    parts_fn = parts_fn or stream_generate
+    requests: queue.Queue = queue.Queue()
+    cancelled: set = set()
+
+    def reader() -> None:
+        for raw in inp:
+            line = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
+            if not line.strip():
+                continue
+            try:
+                req = json.loads(line)
+            except ValueError as err:
+                requests.put({"cmd": "_bad", "message": f"JSON 해석 실패: {err}"})
+                continue
+            if req.get("cmd") == "cancel":
+                cancelled.add(req.get("job"))
+                continue
+            requests.put(req)
+        requests.put({"cmd": "quit"})
+
+    threading.Thread(target=reader, daemon=True).start()
+
+    def send(header: dict, payload: bytes = b"") -> None:
+        header = {**header, "bytes": len(payload)}
+        out.write((json.dumps(header, ensure_ascii=False) + "\n").encode("utf-8"))
+        if payload:
+            out.write(payload)
+        out.flush()
+
+    sr = model.sample_rate
+    gap = b"\x00\x00" * int(sr * CHUNK_GAP_S)
+    ref_cache: dict = {}
+    job: dict | None = None
+    send({"event": "ready", "sample_rate": sr})
+    while True:
+        req: dict = requests.get()
+        try:
+            cmd = req.get("cmd")
+            if cmd == "quit":
+                break
+            if cmd == "_bad":
+                raise ValueError(req["message"])
+            if cmd == "plan":
+                text = str(req.get("text", ""))
+                spans = sentence_spans(text)
+                voice_id, ref_kw, warning = _voice_refs(
+                    model, voices_dir, req.get("voice"), ref_cache
+                )
+                job = {
+                    "id": req.get("job"),
+                    "chunks": [chunk_text(text, sp) for sp in spans],
+                    "ref": ref_kw,
+                }
+                header = {
+                    "event": "plan",
+                    "job": job["id"],
+                    "spans": [list(sp) for sp in spans],
+                    "voice": voice_id,
+                }
+                if warning:
+                    header["warning"] = warning
+                send(header)
+            elif cmd == "gen":
+                if job is None or req.get("job") != job["id"]:
+                    raise ValueError(f"unknown job: {req.get('job')}")
+                i = int(req["index"])
+                chunks = job["chunks"]
+                job_id = job["id"]
+                parts = parts_fn(
+                    model,
+                    chunks[i],
+                    ref_kw=job["ref"],
+                    temperature=temperature,
+                    top_k=top_k,
+                    seed=seed + i,
+                    should_stop=lambda job_id=job_id: job_id in cancelled,
+                )
+                for part in parts:  # 문장 생성 중에 ~1초씩 (첫 조각 0.5초)
+                    if job_id in cancelled:
+                        break
+                    send(
+                        {"event": "audio", "job": job_id, "index": i, "final": False},
+                        _pcm16(part),
+                    )
+                if job_id in cancelled:  # 정지됨 — 요청만 마무리(GUI는 무시)
+                    send(
+                        {
+                            "event": "audio",
+                            "job": job_id,
+                            "index": i,
+                            "final": True,
+                            "cancelled": True,
+                        }
+                    )
+                    continue
+                tail = gap if i + 1 < len(chunks) else b""
+                send({"event": "audio", "job": job_id, "index": i, "final": True}, tail)
+            else:
+                raise ValueError(f"unknown cmd: {cmd}")
+        except Exception as err:  # 요청 하나의 실패는 보고하고 계속 대기
+            message = f"{type(err).__name__}: {err}"
+            send({"event": "error", "job": req.get("job"), "message": message})
+    return 0
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    """상주 모드: 모델을 한 번 로드하고 stdin 요청마다 문장 PCM을 돌려준다."""
+    # stdout은 프로토콜 전용 채널. 라이브러리가 찍는 print(파이썬·C 모두)가
+    # 바이너리 스트림을 깨지 않도록 원래 fd를 복제해 두고 fd 1은 stderr로 돌린다.
+    proto = os.fdopen(os.dup(sys.stdout.fileno()), "wb")
+    sys.stdout.flush()
+    os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+    sys.stdout = sys.stderr
+    model = _load_model(Path(args.model))
+    return serve_loop(
+        model,
+        Path(args.voices_dir),
+        sys.stdin.buffer,
+        proto,
+        seed=args.seed,
+        temperature=args.temperature,
+        top_k=args.top_k,
+    )
 
 
 def cmd_convert(args: argparse.Namespace) -> int:
@@ -385,6 +682,14 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("--top-k", type=int, default=DEFAULT_TOP_K)
     e.add_argument("--seed", type=int, default=1234)
     e.set_defaults(func=cmd_export)
+
+    sv = sub.add_parser("serve", help="상주 모드 — 재생용 문장 PCM 스트리밍 (serve_loop 참고)")
+    sv.add_argument("--model", required=True)
+    sv.add_argument("--voices-dir", required=True)
+    sv.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE)
+    sv.add_argument("--top-k", type=int, default=DEFAULT_TOP_K)
+    sv.add_argument("--seed", type=int, default=1234)
+    sv.set_defaults(func=cmd_serve)
 
     v = sub.add_parser("voices", help="음성 목록 (음성 목록 계약)")
     v.add_argument("--voices-dir", required=True)

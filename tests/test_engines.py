@@ -20,6 +20,7 @@ from engines import (
     KIND_PCM_STREAM,
     KIND_TEXT_SINK,
     ExportProgress,
+    FrameReader,
     HiggsInstall,
     build_export_argv,
     build_voice_list_argv,
@@ -28,6 +29,7 @@ from engines import (
     higgs_speed,
     make_engines,
     parse_export_progress,
+    playback_ready,
 )
 from textproc import ui_speed_to_rate
 from voices import parse_voice_list, parse_voice_list_all, pick_default_voice, pick_first_voice
@@ -205,3 +207,54 @@ def test_parse_export_progress_contract_lines(line, expected):
 )
 def test_parse_export_progress_ignores_other_lines(line):
     assert parse_export_progress(line) is None
+
+
+# ---- 재생 가능 판정 / 스트리밍 worker 프레임 (#75) ----------------------------
+
+
+def test_playback_ready_requires_player_and_installed_worker(tmp_path):
+    kinds = frozenset({KIND_TEXT_SINK, KIND_PCM_STREAM})
+    assert playback_ready(_avspeech(), kinds)  # text-sink는 상주 worker 불필요
+    assert not playback_ready(_avspeech(), frozenset({KIND_PCM_STREAM}))  # 플레이어 없음
+    inst = HiggsInstall(home=tmp_path / "h", script=tmp_path / "w.py")
+    higgs = next(e for e in make_engines(TOOL, inst) if e.id == "higgs")
+    assert not playback_ready(higgs, kinds)  # 미설치
+    for p in (inst.python, inst.script):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("")
+    inst.model_dir.mkdir(parents=True)
+    inst.voices_dir.mkdir(parents=True)
+    assert playback_ready(higgs, kinds)
+    assert higgs.stream_cmd[2:4] == ("serve", "--model")
+
+
+def _frames(chunks):
+    reader, out = FrameReader(), []
+    for c in chunks:
+        out += reader.feed(c)
+    return out
+
+
+STREAM = (
+    b'{"event": "ready", "sample_rate": 24000, "bytes": 0}\n'
+    b'{"event": "audio", "job": 1, "index": 0, "final": false, "bytes": 4}\n\x01\x02\n\x04'
+    b'{"event": "audio", "job": 1, "index": 0, "final": true, "bytes": 0}\n'
+)
+
+
+def test_frame_reader_handles_arbitrary_split_points():
+    whole = _frames([STREAM])
+    assert [(h["event"], p) for h, p in whole] == [
+        ("ready", b""),
+        ("audio", b"\x01\x02\n\x04"),  # 페이로드 속 \n은 줄 구분이 아님
+        ("audio", b""),
+    ]
+    for size in (1, 2, 3, 7, 13):  # 아무 데서나 잘려 와도 같은 결과
+        parts = [STREAM[i : i + size] for i in range(0, len(STREAM), size)]
+        assert _frames(parts) == whole
+
+
+def test_frame_reader_turns_noise_lines_into_errors():
+    frames = _frames([b"Some library warning\n", b'{"event": "ready", "bytes": 0}\n'])
+    assert frames[0][0]["event"] == "error" and "job" not in frames[0][0]
+    assert frames[1][0]["event"] == "ready"

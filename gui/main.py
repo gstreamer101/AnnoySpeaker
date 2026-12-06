@@ -51,6 +51,7 @@ from PySide6.QtWidgets import (
 # 모듈로 분리해 헤드리스 CI에서 단위 테스트한다(이슈 #16, #71). 여기선 그걸
 # 가져다 쓴다.
 from engines import (
+    KIND_PCM_STREAM,
     KIND_TEXT_SINK,
     Engine,
     HiggsInstall,
@@ -60,7 +61,9 @@ from engines import (
     export_temp_files,
     make_engines,
     parse_export_progress,
+    playback_ready,
 )
+from pcmplayer import PcmStreamPlayer
 from textproc import (
     TAIL_PADDING,
     build_spoken_text,
@@ -183,7 +186,7 @@ def _child_env() -> dict[str, str]:
 # GUI가 플레이어를 구현해 둔 재생 방식(kind). 여기 없는 kind의 엔진은 ▶가
 # 비활성화된다(내보내기는 export_cmd만 있으면 동작). 새 kind는 플레이어를
 # 구현하고 MainWindow._players에 등록한 뒤 여기에 추가한다.
-PLAYABLE_KINDS = frozenset({KIND_TEXT_SINK})
+PLAYABLE_KINDS = frozenset({KIND_TEXT_SINK, KIND_PCM_STREAM})
 
 
 class LabeledSlider(QWidget):
@@ -378,10 +381,14 @@ class MainWindow(QMainWindow):
         # 재생 방식(kind)별 플레이어. 현재 엔진의 kind로 골라 쓴다
         # (_active_player). 재생/일시정지 중엔 엔진 콤보박스가 잠기므로 "현재
         # 엔진의 플레이어 = 재생 중인 플레이어"가 항상 성립한다.
-        # text-sink: 인프로세스 GStreamer(PyGObject) — framework 미연결이면 없음.
-        self._players: dict[str, GstPlayer] = {}
+        # text-sink:  인프로세스 GStreamer(PyGObject) — framework 미연결이면 없음.
+        # pcm-stream: 상주 엔진 worker + appsrc (Higgs, gui/pcmplayer.py).
+        self._players: dict[str, GstPlayer | PcmStreamPlayer] = {}
         if GST_AVAILABLE:
             self._players[KIND_TEXT_SINK] = self._connect_player(GstPlayer(self))
+            self._players[KIND_PCM_STREAM] = self._connect_player(
+                PcmStreamPlayer(Gst, _child_env, self)
+            )
 
         self._build_toolbar()
         self._build_central()
@@ -390,16 +397,33 @@ class MainWindow(QMainWindow):
         self._update_char_count()
         self._on_engine_changed(0)
 
-    def _connect_player(self, player: GstPlayer) -> GstPlayer:
-        """플레이어 공통 시그널(단어 범위·완료·실패)을 창에 연결."""
+    def _connect_player(self, player):
+        """플레이어 공통 시그널(단어 범위·완료·실패, 있으면 상태 문구)을 창에 연결."""
         player.wordSpoken.connect(self._on_word)
         player.finished.connect(self._on_play_finished)
         player.failed.connect(self._on_play_failed)
+        if hasattr(player, "statusChanged"):
+            player.statusChanged.connect(self._on_player_status)
         return player
 
-    def _active_player(self) -> GstPlayer | None:
+    def _active_player(self) -> GstPlayer | PcmStreamPlayer | None:
         """현재 엔진의 재생 방식에 맞는 플레이어. 없으면 None."""
         return self._players.get(self._current_engine.kind)
+
+    def _on_player_status(self, text: str) -> None:
+        """플레이어의 진행 문구(모델 로딩·생성 대기 등). 내보내는 중엔 표시하지 않음."""
+        if self._export_process is None:
+            self.status_label.setText(text)
+
+    def _release_engine_workers(self, keep_kind: str | None = None) -> None:
+        """상주 worker(모델)를 가진 플레이어를 내려 메모리를 반납 (keep_kind 제외)."""
+        for kind, player in self._players.items():
+            if kind != keep_kind and hasattr(player, "shutdown"):
+                player.shutdown()
+
+    def closeEvent(self, event) -> None:  # noqa: N802 — Qt 오버라이드
+        self._release_engine_workers()
+        super().closeEvent(event)
 
     # ---- UI construction ---------------------------------------------------
 
@@ -570,14 +594,17 @@ class MainWindow(QMainWindow):
         # 상태바에 현재 엔진의 sink 엘리먼트(없으면 재생 방식) 표시
         self.engine_status.setText(engine.sink_element or engine.kind)
 
-        # 플레이어가 없는 재생 방식이면 ▶ 비활성화 (내보내기는 별개로 판단)
-        self._play_supported = engine.kind in PLAYABLE_KINDS
+        # 플레이어가 없는 재생 방식이거나 상주 worker가 미설치면 ▶ 비활성화
+        # (내보내기는 별개로 판단)
+        self._play_supported = playback_ready(engine, PLAYABLE_KINDS)
         self.play_action.setEnabled(self._play_supported)
-        self.play_action.setToolTip(
-            "재생: 처음부터 / 일시정지 중이면 이어재생 (Cmd+Enter)"
-            if self._play_supported
-            else "이 엔진은 아직 재생을 지원하지 않습니다."
-        )
+        if self._play_supported:
+            play_tip = "재생: 처음부터 / 일시정지 중이면 이어재생 (Cmd+Enter)"
+        elif engine.kind in PLAYABLE_KINDS:
+            play_tip = engine.setup_hint or "재생 엔진을 찾을 수 없습니다."
+        else:
+            play_tip = "이 엔진은 아직 재생을 지원하지 않습니다."
+        self.play_action.setToolTip(play_tip)
 
         # export 명령이 없는(또는 빌드·설치 안 된) 엔진이면 내보내기 비활성화
         export_ok = command_available(engine.export_cmd)
@@ -599,6 +626,12 @@ class MainWindow(QMainWindow):
 
         # 엔진별 음성 목록 갱신
         self._populate_voices()
+
+        # 다른 엔진의 상주 worker는 내리고(메모리 반납), 이 엔진은 미리 로드
+        self._release_engine_workers(keep_kind=engine.kind)
+        player = self._active_player()
+        if self._play_supported and hasattr(player, "warmup"):
+            player.warmup(engine)
 
     def _populate_voices(self) -> None:
         """선택 엔진의 설치 음성으로 음성 콤보박스를 채운다.
@@ -781,6 +814,15 @@ class MainWindow(QMainWindow):
         if not path.lower().endswith(".m4a"):
             path += ".m4a"
 
+        # 상주 worker를 가진 엔진(Higgs)은 내보내기가 별도 프로세스로 모델을 또
+        # 띄운다 → 두 모델이 동시에 메모리에 있지 않도록 재생을 멈추고 worker를
+        # 내린다(끝나면 _on_export_finished에서 다시 미리 로드).
+        player = self._active_player()
+        if hasattr(player, "shutdown"):
+            if self._playback_state != "idle":
+                self._on_stop()
+            player.shutdown()
+
         # 내보내기 CLI 계약(engines.py)대로 argv 조립 — 엔진 명령 접두 + 공통 인자
         rate, pitch, volume = self._slider_values()
         argv = build_export_argv(engine, path, rate, pitch, volume, self._selected_voice())
@@ -898,14 +940,22 @@ class MainWindow(QMainWindow):
                 except OSError:
                     pass
             self.status_label.setText("내보내기 취소됨")
+            self._rewarm_engine_worker()
             return
 
+        self._rewarm_engine_worker()
         if exit_status == QProcess.ExitStatus.CrashExit:
             self.status_label.setText("내보내기 중단됨")
         elif exit_code != 0:
             self.status_label.setText(f"내보내기 실패 (exit {exit_code})")
         else:
             self.status_label.setText(f"저장됨: {path}")
+
+    def _rewarm_engine_worker(self) -> None:
+        """내보내기로 내렸던 상주 worker를 다시 미리 로드 (재생 가능한 엔진일 때)."""
+        player = self._active_player()
+        if self._play_supported and hasattr(player, "warmup"):
+            player.warmup(self._current_engine)
 
     def _on_stop(self) -> None:
         player = self._active_player()
